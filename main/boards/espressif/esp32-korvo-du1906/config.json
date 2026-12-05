@@ -7,9 +7,13 @@
             "name": "esp32-korvo-du1906",
             "sdkconfig_append": [
                 "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
+                "CONFIG_ESPTOOLPY_FLASHFREQ_80M=y",
                 "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m_du1906.csv\"",
                 "CONFIG_SPIRAM=y",
                 "CONFIG_SPIRAM_SPEED_80M=y",
+                "CONFIG_SPIRAM_OCCUPY_VSPI_HOST=y",
+                "CONFIG_D0WD_PSRAM_CLK_IO=6",
+                "CONFIG_D0WD_PSRAM_CS_IO=17",
                 "CONFIG_SPIRAM_USE_MALLOC=y",
                 "CONFIG_WAKE_WORD_DISABLED=y"
             ]
@@ -18,9 +22,13 @@
             "name": "esp32-korvo-du1906-cupid",
             "sdkconfig_append": [
                 "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
+                "CONFIG_ESPTOOLPY_FLASHFREQ_80M=y",
                 "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/8m_du1906.csv\"",
                 "CONFIG_SPIRAM=y",
                 "CONFIG_SPIRAM_SPEED_80M=y",
+                "CONFIG_SPIRAM_OCCUPY_VSPI_HOST=y",
+                "CONFIG_D0WD_PSRAM_CLK_IO=6",
+                "CONFIG_D0WD_PSRAM_CS_IO=17",
                 "CONFIG_SPIRAM_USE_MALLOC=y",
                 "CONFIG_WAKE_WORD_DISABLED=y",
                 "CONFIG_DU1906_DSP_PINOUT_CUPID=y"
