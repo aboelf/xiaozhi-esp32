@@ -56,6 +56,36 @@ private:
             ESP_LOGW(kTag,
                      "DU1906 DSP not started; verify dsp_bin partition and board pinout "
                      "(Korvo vs Cupid)");
+            dsp_.ReleaseSpi();
+            const Du1906DspDriver::Config korvo_probe = {
+                .spi_host = SPI2_HOST,
+                .mosi_pin = GPIO_NUM_33,
+                .miso_pin = GPIO_NUM_34,
+                .sclk_pin = GPIO_NUM_25,
+                .cs_pin = GPIO_NUM_26,
+                .reset_pin = GPIO_NUM_27,
+                .irq_pin = GPIO_NUM_38,
+                .clock_hz = 2 * 1000 * 1000,
+            };
+            Du1906DspDriver::ProbeSpiPinout(korvo_probe, "Korvo-2MHz");
+
+            const Du1906DspDriver::Config cupid_probe = {
+                .spi_host = SPI2_HOST,
+                .mosi_pin = GPIO_NUM_4,
+                .miso_pin = GPIO_NUM_13,
+                .sclk_pin = GPIO_NUM_14,
+                .cs_pin = GPIO_NUM_27,
+                .reset_pin = GPIO_NUM_21,
+                .irq_pin = GPIO_NUM_35,
+                .clock_hz = 2 * 1000 * 1000,
+            };
+            const uint8_t cupid_st = Du1906DspDriver::ProbeSpiPinout(cupid_probe, "Cupid-2MHz");
+            if (cupid_st != 0x00 && cupid_st != 0xFF) {
+                ESP_LOGW(kTag,
+                         ">>> Cupid DSP pinout responded (st=0x%02x)! Switch to "
+                         "esp32-korvo-du1906-cupid <<<",
+                         cupid_st);
+            }
         }
     }
 

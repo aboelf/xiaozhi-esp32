@@ -69,6 +69,8 @@ public:
     Du1906DspDriver& operator=(const Du1906DspDriver&) = delete;
 
     bool Init();
+    void ReleaseSpi();
+    static uint8_t ProbeSpiPinout(const Config& cfg, const char* label);
     bool IsReady() const { return ready_; }
 
     void Reset();

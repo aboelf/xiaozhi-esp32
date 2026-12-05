@@ -18,6 +18,49 @@ constexpr uint8_t kTasRegDeviceCtrl2 = 0x03;
 constexpr uint8_t kTasRegMasterVol = 0x4C;
 constexpr uint8_t kTasRegFaultClear = 0x78;
 constexpr uint8_t kTasRegPage = 0x7F;
+
+void DumpI2cChipRegs(i2c_master_bus_handle_t bus, uint8_t addr) {
+    i2c_master_dev_handle_t dev = nullptr;
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = 100000,
+        .scl_wait_us = 0,
+        .flags = {},
+    };
+    if (i2c_master_bus_add_device(bus, &dev_cfg, &dev) != ESP_OK) {
+        return;
+    }
+
+    auto dump_range = [dev, addr](const char* tag, const uint8_t* regs, size_t count) {
+        char line[80] = {};
+        size_t p = 0;
+        for (size_t i = 0; i < count && p + 4 < sizeof(line); ++i) {
+            uint8_t val = 0;
+            const uint8_t reg = regs[i];
+            if (i2c_master_transmit_receive(dev, &reg, 1, &val, 1, 20) == ESP_OK) {
+                p += static_cast<size_t>(std::snprintf(line + p, sizeof(line) - p,
+                                                      i == 0 ? "%02x" : " %02x", val));
+            } else {
+                p += static_cast<size_t>(
+                    std::snprintf(line + p, sizeof(line) - p, i == 0 ? "--" : " --"));
+            }
+        }
+        ESP_LOGI(kTag, "I2C 0x%02x [%s]: %s", addr, tag, line);
+    };
+
+    static constexpr uint8_t kRegs00[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                          0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F};
+    static constexpr uint8_t kRegs10[] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                          0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F};
+    static constexpr uint8_t kRegsId[] = {0x3D, 0x3E, 0x3F, 0xF8, 0xF9, 0xFA,
+                                          0xFB, 0xFC, 0xFD, 0xFE, 0xFF};
+    dump_range("00-0f", kRegs00, sizeof(kRegs00));
+    dump_range("10-1f", kRegs10, sizeof(kRegs10));
+    dump_range("3d-3f,f8-ff", kRegsId, sizeof(kRegsId));
+
+    i2c_master_bus_rm_device(dev);
+}
 }  // namespace
 
 Du1906AudioCodec::Du1906AudioCodec(i2c_master_bus_handle_t i2c_bus, Du1906DspDriver* dsp,
@@ -143,13 +186,37 @@ void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
 
     char found[96] = {};
     size_t pos = 0;
+    uint8_t scanned_addrs[4] = {};
+    size_t scanned_count = 0;
     for (uint8_t a = 0x08; a <= 0x77; ++a) {
-        if (i2c_master_probe(i2c_bus_, a, 20) == ESP_OK && pos + 6 < sizeof(found)) {
-            pos += static_cast<size_t>(std::snprintf(found + pos, sizeof(found) - pos,
-                                                     pos == 0 ? "0x%02x" : " 0x%02x", a));
+        if (i2c_master_probe(i2c_bus_, a, 20) == ESP_OK) {
+            if (pos + 6 < sizeof(found)) {
+                pos += static_cast<size_t>(std::snprintf(found + pos, sizeof(found) - pos,
+                                                         pos == 0 ? "0x%02x" : " 0x%02x", a));
+            }
+            if (scanned_count < sizeof(scanned_addrs)) {
+                scanned_addrs[scanned_count++] = a;
+            }
         }
     }
     ESP_LOGI(kTag, "I2C0 7-bit scan: %s", pos == 0 ? "none" : found);
+    for (size_t i = 0; i < scanned_count; ++i) {
+        if (scanned_addrs[i] != addr) {
+            DumpI2cChipRegs(i2c_bus_, scanned_addrs[i]);
+        }
+    }
+
+    static constexpr int kSnapPins[] = {2, 5, 12, 14, 15, 19, 21, 22, 32, 35, 36, 37, 39};
+    char snap[112] = {};
+    size_t sp = 0;
+    for (int pin : kSnapPins) {
+        if (sp + 8 < sizeof(snap)) {
+            sp += static_cast<size_t>(
+                std::snprintf(snap + sp, sizeof(snap) - sp, sp == 0 ? "%d=%d" : " %d=%d", pin,
+                              gpio_get_level(static_cast<gpio_num_t>(pin))));
+        }
+    }
+    ESP_LOGI(kTag, "GPIO snapshot: %s", snap);
 
     uint8_t actual_addr = addr;
     if (i2c_master_probe(i2c_bus_, actual_addr, 20) != ESP_OK) {

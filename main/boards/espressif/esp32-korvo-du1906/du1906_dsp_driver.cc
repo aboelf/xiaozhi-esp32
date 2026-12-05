@@ -64,15 +64,7 @@ Du1906DspDriver::Du1906DspDriver(const Config& config) : config_(config) {
 }
 
 Du1906DspDriver::~Du1906DspDriver() {
-    StopWakeupListener();
-    if (spi_dev_ != nullptr) {
-        spi_bus_remove_device(spi_dev_);
-        spi_dev_ = nullptr;
-    }
-    if (spi_bus_owned_) {
-        spi_bus_free(config_.spi_host);
-        spi_bus_owned_ = false;
-    }
+    ReleaseSpi();
     if (dma_tx_buf_ != nullptr) {
         heap_caps_free(dma_tx_buf_);
         dma_tx_buf_ = nullptr;
@@ -85,6 +77,151 @@ Du1906DspDriver::~Du1906DspDriver() {
         heap_caps_free(dl_chunk_buf_);
         dl_chunk_buf_ = nullptr;
     }
+}
+
+void Du1906DspDriver::ReleaseSpi() {
+    StopWakeupListener();
+    ready_ = false;
+    if (spi_dev_ != nullptr) {
+        spi_bus_remove_device(spi_dev_);
+        spi_dev_ = nullptr;
+    }
+    if (spi_bus_owned_) {
+        spi_bus_free(config_.spi_host);
+        spi_bus_owned_ = false;
+    }
+}
+
+uint8_t Du1906DspDriver::ProbeSpiPinout(const Config& cfg, const char* label) {
+    if (cfg.miso_pin == GPIO_NUM_NC || cfg.reset_pin == GPIO_NUM_NC ||
+        cfg.mosi_pin == GPIO_NUM_NC || cfg.sclk_pin == GPIO_NUM_NC || cfg.cs_pin == GPIO_NUM_NC) {
+        return 0xFF;
+    }
+
+    gpio_config_t miso_cfg = {};
+    miso_cfg.pin_bit_mask = 1ULL << cfg.miso_pin;
+    miso_cfg.mode = GPIO_MODE_INPUT;
+    miso_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    miso_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    miso_cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&miso_cfg);
+
+    gpio_config_t rst_cfg = {};
+    rst_cfg.pin_bit_mask = 1ULL << cfg.reset_pin;
+    rst_cfg.mode = GPIO_MODE_OUTPUT;
+    rst_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    rst_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    rst_cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&rst_cfg);
+
+    gpio_set_level(cfg.reset_pin, 0);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    const int miso_rst0 = gpio_get_level(cfg.miso_pin);
+
+    gpio_set_level(cfg.reset_pin, 1);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    const int miso_rst1 = gpio_get_level(cfg.miso_pin);
+
+    spi_bus_config_t bus_cfg = {};
+    bus_cfg.mosi_io_num = cfg.mosi_pin;
+    bus_cfg.miso_io_num = cfg.miso_pin;
+    bus_cfg.sclk_io_num = cfg.sclk_pin;
+    bus_cfg.quadwp_io_num = -1;
+    bus_cfg.quadhd_io_num = -1;
+    bus_cfg.max_transfer_sz = 64;
+
+    bool own_bus = false;
+    esp_err_t ret = spi_bus_initialize(cfg.spi_host, &bus_cfg, SPI_DMA_CH_AUTO);
+    if (ret == ESP_OK) {
+        own_bus = true;
+    } else if (ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "Probe [%s] spi_bus_initialize failed: %s", label, esp_err_to_name(ret));
+        return 0xFF;
+    }
+
+    spi_device_interface_config_t dev_cfg = {};
+    dev_cfg.clock_speed_hz = cfg.clock_hz;
+    dev_cfg.mode = 0;
+    dev_cfg.spics_io_num = cfg.cs_pin;
+    dev_cfg.queue_size = 2;
+    spi_device_handle_t dev = nullptr;
+    ret = spi_bus_add_device(cfg.spi_host, &dev_cfg, &dev);
+    if (ret != ESP_OK) {
+        ESP_LOGW(kTag, "Probe [%s] spi_bus_add_device failed: %s", label, esp_err_to_name(ret));
+        if (own_bus) {
+            spi_bus_free(cfg.spi_host);
+        }
+        return 0xFF;
+    }
+
+    auto* tx = static_cast<uint8_t*>(heap_caps_malloc(16, MALLOC_CAP_DMA));
+    auto* rx = static_cast<uint8_t*>(heap_caps_malloc(16, MALLOC_CAP_DMA));
+    uint8_t st_after_hdr = 0xFF;
+    uint8_t st_bare = 0xFF;
+    if (tx != nullptr && rx != nullptr) {
+        std::memset(tx, 0, 16);
+        std::memset(rx, 0, 16);
+        tx[0] = 0xAA;
+        tx[1] = 0x00;
+        spi_transaction_t t1 = {};
+        t1.length = 16;
+        t1.tx_buffer = tx;
+        spi_device_transmit(dev, &t1);
+
+        tx[0] = kDspOpReadReg;
+        tx[1] = 0xA0;
+        tx[2] = 0x07;
+        tx[3] = 0xFF;
+        tx[4] = 0x00;
+        spi_transaction_t t2 = {};
+        t2.length = 40;
+        t2.tx_buffer = tx;
+        spi_device_transmit(dev, &t2);
+
+        std::memset(tx, 0, 16);
+        std::memset(rx, 0, 16);
+        tx[0] = kSpiCmdStatus;
+        spi_transaction_t t3 = {};
+        t3.length = 16;
+        t3.tx_buffer = tx;
+        t3.rx_buffer = rx;
+        if (spi_device_transmit(dev, &t3) == ESP_OK) {
+            st_after_hdr = rx[1];
+        }
+
+        std::memset(tx, 0, 16);
+        std::memset(rx, 0, 16);
+        tx[0] = kSpiCmdStatus;
+        spi_transaction_t t4 = {};
+        t4.length = 16;
+        t4.tx_buffer = tx;
+        t4.rx_buffer = rx;
+        if (spi_device_transmit(dev, &t4) == ESP_OK) {
+            st_bare = rx[1];
+        }
+    }
+    if (tx != nullptr) {
+        heap_caps_free(tx);
+    }
+    if (rx != nullptr) {
+        heap_caps_free(rx);
+    }
+
+    spi_bus_remove_device(dev);
+    if (own_bus) {
+        spi_bus_free(cfg.spi_host);
+    }
+    gpio_reset_pin(cfg.mosi_pin);
+    gpio_reset_pin(cfg.miso_pin);
+    gpio_reset_pin(cfg.sclk_pin);
+    gpio_reset_pin(cfg.cs_pin);
+
+    ESP_LOGI(kTag,
+             "Probe [%s] MOSI=%d MISO=%d SCLK=%d CS=%d RST=%d: miso_rst0=%d miso_rst1=%d "
+             "st_hdr=0x%02x st_bare=0x%02x",
+             label, cfg.mosi_pin, cfg.miso_pin, cfg.sclk_pin, cfg.cs_pin, cfg.reset_pin, miso_rst0,
+             miso_rst1, st_after_hdr, st_bare);
+    return st_after_hdr;
 }
 
 bool Du1906DspDriver::InitGpioAndSpi() {
