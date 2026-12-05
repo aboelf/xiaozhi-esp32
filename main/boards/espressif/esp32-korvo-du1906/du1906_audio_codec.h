@@ -10,6 +10,7 @@
 
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
+#include <sdkconfig.h>
 
 class Du1906AudioCodec : public AudioCodec {
 public:
@@ -29,7 +30,7 @@ protected:
     virtual int Write(const int16_t* data, int samples) override;
 
 private:
-    static constexpr size_t kRxFifoCapacity = 1024;
+    static constexpr size_t kRxFifoCapacity = 2048;
 
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     i2c_master_dev_handle_t tas5805m_dev_ = nullptr;
@@ -37,9 +38,15 @@ private:
     gpio_num_t pa_pin_ = GPIO_NUM_NC;
 
     bool tas5805m_ready_ = false;
-    std::mutex data_if_mutex_;
+    std::mutex tx_mutex_;
+    std::mutex rx_mutex_;
+    std::mutex i2c_mutex_;
 
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+    std::vector<int32_t> tx_stereo_buf_;
+#else
     std::vector<int16_t> tx_stereo_buf_;
+#endif
     int16_t rx_fifo_[kRxFifoCapacity] = {};
     size_t rx_fifo_count_ = 0;
     int16_t pcm_frame_buf_[Du1906DspDriver::kPcmFrameSamples] = {};
@@ -50,6 +57,7 @@ private:
     bool TasWriteReg(uint8_t reg, uint8_t val);
     bool TasReadReg(uint8_t reg, uint8_t* val);
     void SetTasMute(bool mute);
+    void RecoverTasPlayState();
 };
 
 #endif // DU1906_AUDIO_CODEC_H_

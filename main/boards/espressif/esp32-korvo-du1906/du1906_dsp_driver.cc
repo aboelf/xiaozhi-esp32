@@ -667,6 +667,12 @@ bool Du1906DspDriver::StartWakeupListener(std::function<void(const std::string&)
     if (!ready_ || config_.irq_pin == GPIO_NUM_NC) {
         return false;
     }
+    if (reg_info_.dsp_cmd_que_depth == 0 || reg_info_.dsp_cmd_que_stride < 16) {
+        ESP_LOGW(kTag, "Invalid DSP cmd queue metadata (depth=%lu stride=%lu)",
+                 static_cast<unsigned long>(reg_info_.dsp_cmd_que_depth),
+                 static_cast<unsigned long>(reg_info_.dsp_cmd_que_stride));
+        return false;
+    }
     if (irq_running_) {
         return true;
     }
@@ -686,7 +692,10 @@ bool Du1906DspDriver::StartWakeupListener(std::function<void(const std::string&)
     irq_cfg.pin_bit_mask = 1ULL << config_.irq_pin;
     irq_cfg.mode = GPIO_MODE_INPUT;
     irq_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
-    irq_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    // Original bds_light SDK sets pull_down_en = ENABLE; ESP32 input-only pads (GPIO34-39)
+    // lack internal pulldowns and ESP-IDF v6.1 gpio_config() rejects pulldown on them.
+    irq_cfg.pull_down_en =
+        GPIO_IS_VALID_OUTPUT_GPIO(config_.irq_pin) ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE;
     irq_cfg.intr_type = GPIO_INTR_POSEDGE;
     gpio_config(&irq_cfg);
 

@@ -61,14 +61,15 @@
 #define ADC_BUTTON_UNIT          ADC_UNIT_1
 #define ADC_BUTTON_CHANNEL       ADC_CHANNEL_0
 
-// ADC ladder thresholds (mV) matching {200, 900, 1500, 2100, 2930}
-#define ADC_BTN_VOLUP_MIN_MV     0
-#define ADC_BTN_VOLUP_MAX_MV     550
-#define ADC_BTN_VOLDOWN_MIN_MV   551
-#define ADC_BTN_VOLDOWN_MAX_MV   1200
-#define ADC_BTN_MUTE_MIN_MV      1201
-#define ADC_BTN_MUTE_MAX_MV      1800
-#define ADC_BTN_SET_MIN_MV       1801
-#define ADC_BTN_SET_MAX_MV       2550
+// ADC ladder thresholds (mV) matching ESP-ADF btn_array {200, 900, 1500, 2100, 2930}
+// where each step i matches (step[i], step[i+1]].
+#define ADC_BTN_VOLUP_MIN_MV     200
+#define ADC_BTN_VOLUP_MAX_MV     900
+#define ADC_BTN_VOLDOWN_MIN_MV   901
+#define ADC_BTN_VOLDOWN_MAX_MV   1500
+#define ADC_BTN_MUTE_MIN_MV      1501
+#define ADC_BTN_MUTE_MAX_MV      2100
+#define ADC_BTN_SET_MIN_MV       2101
+#define ADC_BTN_SET_MAX_MV       2930
 
 #endif // _BOARD_CONFIG_H_

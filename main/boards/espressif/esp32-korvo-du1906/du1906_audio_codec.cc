@@ -15,6 +15,7 @@ constexpr const char* kTag = "Du1906Codec";
 constexpr uint8_t kTasRegBook = 0x00;
 constexpr uint8_t kTasRegDeviceCtrl2 = 0x03;
 constexpr uint8_t kTasRegMasterVol = 0x4C;
+constexpr uint8_t kTasRegFaultClear = 0x78;
 constexpr uint8_t kTasRegPage = 0x7F;
 }  // namespace
 
@@ -31,8 +32,17 @@ Du1906AudioCodec::Du1906AudioCodec(i2c_master_bus_handle_t i2c_bus, Du1906DspDri
     input_channels_ = 1;
     output_channels_ = 1;
 
+    tx_stereo_buf_.reserve(static_cast<size_t>(output_sample_rate_) / 1000 * 60 * 2);
     InitI2sTx(bclk, ws, dout);
+    // TAS5805M must receive active I2S BCLK/WS clocks before DSP/play-mode I2C writes.
+    ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+    vTaskDelay(pdMS_TO_TICKS(10));
     InitTas5805m(tas5805m_addr);
+    if (tas5805m_ready_) {
+        std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
+        SetTasMute(true);
+    }
+    ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
     InitEs7243(es7243_linein_addr, "LineIn");
     InitEs7243(es7243_aecref_addr, "AecRef");
 }
@@ -73,8 +83,13 @@ void Du1906AudioCodec::InitI2sTx(gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout
 #endif
             .mclk_multiple = I2S_MCLK_MULTIPLE_256,
         },
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT,
+                                                        I2S_SLOT_MODE_STEREO),
+#else
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
                                                         I2S_SLOT_MODE_STEREO),
+#endif
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = bclk,
@@ -226,6 +241,16 @@ void Du1906AudioCodec::SetTasMute(bool mute) {
     }
 }
 
+void Du1906AudioCodec::RecoverTasPlayState() {
+    if (!tas5805m_ready_) {
+        return;
+    }
+    TasWriteReg(kTasRegBook, 0x00);
+    TasWriteReg(kTasRegPage, 0x00);
+    TasWriteReg(kTasRegFaultClear, 0x80);
+    TasWriteReg(kTasRegDeviceCtrl2, 0x03);
+}
+
 void Du1906AudioCodec::Start() {
     AudioCodec::Start();
     SetOutputVolume(output_volume_);
@@ -235,7 +260,7 @@ void Du1906AudioCodec::SetOutputVolume(int volume) {
     int clamped = std::clamp(volume, 0, 100);
     AudioCodec::SetOutputVolume(clamped);
     if (tas5805m_ready_) {
-        std::lock_guard<std::mutex> lock(data_if_mutex_);
+        std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
         TasWriteReg(kTasRegBook, 0x00);
         TasWriteReg(kTasRegPage, 0x00);
         const size_t idx = static_cast<size_t>(clamped / 5);
@@ -245,7 +270,7 @@ void Du1906AudioCodec::SetOutputVolume(int volume) {
 }
 
 void Du1906AudioCodec::EnableInput(bool enable) {
-    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    std::lock_guard<std::mutex> rx_lock(rx_mutex_);
     if (enable == input_enabled_) {
         return;
     }
@@ -261,22 +286,29 @@ void Du1906AudioCodec::EnableInput(bool enable) {
 }
 
 void Du1906AudioCodec::EnableOutput(bool enable) {
-    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
     if (enable == output_enabled_) {
         return;
     }
     if (enable) {
         ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
-        SetTasMute(false);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        {
+            std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
+            RecoverTasPlayState();
+        }
     } else {
-        SetTasMute(true);
+        {
+            std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
+            SetTasMute(true);
+        }
         ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
     }
     AudioCodec::EnableOutput(enable);
 }
 
 int Du1906AudioCodec::Write(const int16_t* data, int samples) {
-    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
     if (!output_enabled_ || tx_handle_ == nullptr || data == nullptr || samples <= 0) {
         return 0;
     }
@@ -288,7 +320,11 @@ int Du1906AudioCodec::Write(const int16_t* data, int samples) {
 
     if (tas5805m_ready_) {
         for (int i = 0; i < samples; ++i) {
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+            const int32_t s = static_cast<int32_t>(data[i]) << 16;
+#else
             const int16_t s = data[i];
+#endif
             tx_stereo_buf_[i * 2] = s;
             tx_stereo_buf_[i * 2 + 1] = s;
         }
@@ -298,25 +334,31 @@ int Du1906AudioCodec::Write(const int16_t* data, int samples) {
         for (int i = 0; i < samples; ++i) {
             int32_t v = static_cast<int32_t>((static_cast<int64_t>(data[i]) * scale) >> 16);
             v = std::clamp<int32_t>(v, INT16_MIN, INT16_MAX);
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+            const int32_t s = v << 16;
+#else
             const int16_t s = static_cast<int16_t>(v);
+#endif
             tx_stereo_buf_[i * 2] = s;
             tx_stereo_buf_[i * 2 + 1] = s;
         }
     }
 
+    using SlotSample = decltype(tx_stereo_buf_)::value_type;
     size_t bytes_written = 0;
     esp_err_t ret = i2s_channel_write(tx_handle_, tx_stereo_buf_.data(),
-                                      stereo_samples * sizeof(int16_t), &bytes_written, portMAX_DELAY);
+                                      stereo_samples * sizeof(SlotSample), &bytes_written, portMAX_DELAY);
     if (ret != ESP_OK) {
         return 0;
     }
-    return static_cast<int>(bytes_written / (2 * sizeof(int16_t)));
+    return static_cast<int>(bytes_written / (2 * sizeof(SlotSample)));
 }
 
 int Du1906AudioCodec::Read(int16_t* dest, int samples) {
     if (dest == nullptr || samples <= 0) {
         return 0;
     }
+    std::lock_guard<std::mutex> rx_lock(rx_mutex_);
     if (dsp_ == nullptr || !dsp_->IsReady()) {
         vTaskDelay(pdMS_TO_TICKS(20));
         return 0;

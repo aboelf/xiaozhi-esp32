@@ -45,8 +45,12 @@ private:
     void InitializeDsp() {
         if (dsp_.Init()) {
             dsp_.StartWakeupListener([](const std::string& word) {
-                Application::GetInstance().Schedule(
-                    [word]() { Application::GetInstance().WakeWordInvoke(word); });
+                Application::GetInstance().Schedule([word]() {
+                    auto& app = Application::GetInstance();
+                    if (app.GetDeviceState() != kDeviceStateStarting) {
+                        app.WakeWordInvoke(word);
+                    }
+                });
             });
         } else {
             ESP_LOGW(kTag,
