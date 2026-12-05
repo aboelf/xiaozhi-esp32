@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include <driver/i2s_common.h>
@@ -131,23 +132,47 @@ void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
         io_conf.intr_type = GPIO_INTR_DISABLE;
         gpio_config(&io_conf);
         gpio_set_level(pa_pin_, 0);
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(pdMS_TO_TICKS(20));
         gpio_set_level(pa_pin_, 1);
-        vTaskDelay(pdMS_TO_TICKS(15));
+        vTaskDelay(pdMS_TO_TICKS(30));
     }
 
     if (i2c_bus_ == nullptr) {
         return;
     }
+
+    char found[96] = {};
+    size_t pos = 0;
+    for (uint8_t a = 0x08; a <= 0x77; ++a) {
+        if (i2c_master_probe(i2c_bus_, a, 20) == ESP_OK && pos + 6 < sizeof(found)) {
+            pos += static_cast<size_t>(std::snprintf(found + pos, sizeof(found) - pos,
+                                                     pos == 0 ? "0x%02x" : " 0x%02x", a));
+        }
+    }
+    ESP_LOGI(kTag, "I2C0 7-bit scan: %s", pos == 0 ? "none" : found);
+
+    uint8_t actual_addr = addr;
+    if (i2c_master_probe(i2c_bus_, actual_addr, 20) != ESP_OK) {
+        static constexpr uint8_t kTasCandidates[] = {0x2C, 0x2D, 0x2E, 0x2F};
+        for (uint8_t cand : kTasCandidates) {
+            if (cand != addr && i2c_master_probe(i2c_bus_, cand, 20) == ESP_OK) {
+                ESP_LOGW(kTag, "TAS5805M missing at 0x%02x, using responding addr 0x%02x", addr,
+                         cand);
+                actual_addr = cand;
+                break;
+            }
+        }
+    }
+
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = addr,
+        .device_address = actual_addr,
         .scl_speed_hz = 400000,
         .scl_wait_us = 0,
         .flags = {},
     };
     if (i2c_master_bus_add_device(i2c_bus_, &dev_cfg, &tas5805m_dev_) != ESP_OK) {
-        ESP_LOGW(kTag, "Failed adding TAS5805M I2C device at 0x%02x", addr);
+        ESP_LOGW(kTag, "Failed adding TAS5805M I2C device at 0x%02x", actual_addr);
         return;
     }
 
@@ -161,7 +186,7 @@ void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
         }
         if (reg == CFG_META_DELAY) {
             if (val > 0) {
-                vTaskDelay(pdMS_TO_TICKS(val));
+                vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(val)));
             }
             continue;
         }
@@ -174,6 +199,13 @@ void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
             break;
         }
         if (!TasWriteReg(reg, val)) {
+            // Immediately after soft-reset ({0x01, 0x11}), TAS5805M may NACK dummy writes
+            // until the subsequent CFG_META_DELAY completes (index <= 15).
+            if (i < 16) {
+                continue;
+            }
+            ESP_LOGW(kTag, "TAS5805M NACK at idx=%u reg=0x%02x val=0x%02x",
+                     static_cast<unsigned>(i), reg, val);
             ok = false;
             break;
         }
@@ -181,9 +213,13 @@ void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
 
     if (ok) {
         tas5805m_ready_ = true;
-        ESP_LOGI(kTag, "TAS5805M initialized at 7-bit I2C addr 0x%02x", addr);
+        uint8_t ctrl2 = 0;
+        TasReadReg(kTasRegDeviceCtrl2, &ctrl2);
+        ESP_LOGI(kTag, "TAS5805M initialized at 7-bit I2C addr 0x%02x (reg03=0x%02x)", actual_addr,
+                 ctrl2);
     } else {
-        ESP_LOGW(kTag, "TAS5805M init NACK at 0x%02x; falling back to software I2S volume", addr);
+        ESP_LOGW(kTag, "TAS5805M init NACK at 0x%02x; falling back to software I2S volume",
+                 actual_addr);
         i2c_master_bus_rm_device(tas5805m_dev_);
         tas5805m_dev_ = nullptr;
     }

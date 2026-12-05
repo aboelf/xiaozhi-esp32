@@ -133,7 +133,7 @@ private:
 
     bool SpiWriteRaw(const uint8_t* data, size_t len);
     bool SpiReadRaw(const uint8_t* cmd, size_t cmd_len, uint8_t* rx, size_t rx_len);
-    uint8_t GetSpiStatusLocked();
+    uint8_t GetSpiStatusLocked(uint8_t* raw_out = nullptr);
     bool SpiTransferLocked(uint8_t opcode, uint32_t addr, uint8_t* data, size_t len);
 
     static void IRAM_ATTR GpioIsrHandler(void* arg);

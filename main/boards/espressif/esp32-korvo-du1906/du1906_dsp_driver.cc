@@ -176,10 +176,19 @@ bool Du1906DspDriver::SpiReadRaw(const uint8_t* cmd, size_t cmd_len, uint8_t* rx
     return true;
 }
 
-uint8_t Du1906DspDriver::GetSpiStatusLocked() {
+uint8_t Du1906DspDriver::GetSpiStatusLocked(uint8_t* raw_out) {
     const uint8_t cmd = kSpiCmdStatus;
     uint8_t st = 0;
-    if (!SpiReadRaw(&cmd, 1, &st, 1) || st == 0) {
+    if (!SpiReadRaw(&cmd, 1, &st, 1)) {
+        if (raw_out != nullptr) {
+            *raw_out = 0xFF;
+        }
+        return 0xFF;
+    }
+    if (raw_out != nullptr) {
+        *raw_out = st;
+    }
+    if (st == 0) {
         return 0xFF;
     }
     return st;
@@ -201,13 +210,16 @@ bool Du1906DspDriver::SpiTransferLocked(uint8_t opcode, uint32_t addr, uint8_t* 
         return false;
     }
 
-    auto wait_status = [this](auto pred) {
+    auto wait_status = [this, opcode, addr](auto pred) {
+        uint8_t last_raw_st = 0xFF;
         for (int attempt = 0; attempt < 4; ++attempt) {
-            const uint8_t st = GetSpiStatusLocked();
+            const uint8_t st = GetSpiStatusLocked(&last_raw_st);
             if (pred(st)) {
                 return true;
             }
         }
+        ESP_LOGW(kTag, "DSP SPI op=0x%02x addr=0x%08lx status timeout (last_raw_st=0x%02x)",
+                 opcode, static_cast<unsigned long>(addr), last_raw_st);
         return false;
     };
 

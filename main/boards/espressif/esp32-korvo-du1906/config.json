@@ -15,6 +15,7 @@
                 "CONFIG_D0WD_PSRAM_CLK_IO=6",
                 "CONFIG_D0WD_PSRAM_CS_IO=17",
                 "CONFIG_SPIRAM_USE_MALLOC=y",
+                "CONFIG_FREERTOS_HZ=1000",
                 "CONFIG_WAKE_WORD_DISABLED=y"
             ]
         },
@@ -30,6 +31,7 @@
                 "CONFIG_D0WD_PSRAM_CLK_IO=6",
                 "CONFIG_D0WD_PSRAM_CS_IO=17",
                 "CONFIG_SPIRAM_USE_MALLOC=y",
+                "CONFIG_FREERTOS_HZ=1000",
                 "CONFIG_WAKE_WORD_DISABLED=y",
                 "CONFIG_DU1906_DSP_PINOUT_CUPID=y"
             ]

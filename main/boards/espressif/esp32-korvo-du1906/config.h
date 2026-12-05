@@ -12,7 +12,7 @@
 
 // DU1906 DSP SPI / Control pins
 #define DSP_SPI_HOST             SPI2_HOST
-#define DSP_SPI_CLOCK_HZ         (16 * 1000 * 1000)
+#define DSP_SPI_CLOCK_HZ         (8 * 1000 * 1000)
 
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
 // Reverse-engineered from du1906/components/bds_light/lib/libbds_light_sdk_cupid.a
