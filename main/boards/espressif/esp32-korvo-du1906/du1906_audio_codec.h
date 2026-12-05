@@ -17,7 +17,8 @@ public:
     Du1906AudioCodec(i2c_master_bus_handle_t i2c_bus, Du1906DspDriver* dsp,
                      int input_sample_rate, int output_sample_rate, gpio_num_t bclk,
                      gpio_num_t ws, gpio_num_t dout, gpio_num_t pa_pin, uint8_t tas5805m_addr,
-                     uint8_t es7243_linein_addr, uint8_t es7243_aecref_addr);
+                     uint8_t es7243_linein_addr, uint8_t es7243_aecref_addr,
+                     uint8_t es7243e_addr = 0);
     virtual ~Du1906AudioCodec();
 
     virtual void Start() override;
@@ -56,6 +57,7 @@ private:
     void InitTas5805m();
     void LogTas5805mDiag(const char* stage);
     void InitEs7243(uint8_t addr, const char* label);
+    void InitEs7243e(uint8_t addr);
     bool TasWriteReg(uint8_t reg, uint8_t val);
     bool TasReadReg(uint8_t reg, uint8_t* val);
     void SetTasMute(bool mute);

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include <driver/i2s_common.h>
@@ -33,7 +34,8 @@ Du1906AudioCodec::Du1906AudioCodec(i2c_master_bus_handle_t i2c_bus, Du1906DspDri
                                    int input_sample_rate, int output_sample_rate,
                                    gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
                                    gpio_num_t pa_pin, uint8_t tas5805m_addr,
-                                   uint8_t es7243_linein_addr, uint8_t es7243_aecref_addr)
+                                   uint8_t es7243_linein_addr, uint8_t es7243_aecref_addr,
+                                   uint8_t es7243e_addr)
     : i2c_bus_(i2c_bus), dsp_(dsp), pa_pin_(pa_pin) {
     duplex_ = false;
     input_reference_ = false;
@@ -61,6 +63,44 @@ Du1906AudioCodec::Du1906AudioCodec(i2c_master_bus_handle_t i2c_bus, Du1906DspDri
     }
     InitEs7243(es7243_linein_addr, "LineIn");
     InitEs7243(es7243_aecref_addr, "AecRef");
+    InitEs7243e(es7243e_addr);
+    if (es7243e_addr != 0 && dsp_ != nullptr && dsp_->IsReady()) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        if (dsp_->OpenPcm0()) {
+            int frames_got = 0;
+            int min_s = INT16_MAX;
+            int max_s = INT16_MIN;
+            int peak = 0;
+            int nonzero = 0;
+            int total_samples = 0;
+            const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(200);
+            while (frames_got < 10 && xTaskGetTickCount() < deadline) {
+                const int got = dsp_->ReadPcm0Frame(pcm_frame_buf_);
+                if (got > 0) {
+                    ++frames_got;
+                    for (int i = 0; i < got; ++i) {
+                        const int v = pcm_frame_buf_[i];
+                        min_s = std::min(min_s, v);
+                        max_s = std::max(max_s, v);
+                        peak = std::max(peak, std::abs(v));
+                        if (v != 0) {
+                            ++nonzero;
+                        }
+                        ++total_samples;
+                    }
+                } else if (got == 0) {
+                    vTaskDelay(pdMS_TO_TICKS(4));
+                } else {
+                    break;
+                }
+            }
+            dsp_->ClosePcm0();
+            ESP_LOGI(kTag,
+                     "DSP PCM0 mic self-check: frames=%d min=%d max=%d peak=%d nonzero=%d/%d",
+                     frames_got, frames_got > 0 ? min_s : 0, frames_got > 0 ? max_s : 0, peak,
+                     nonzero, total_samples);
+        }
+    }
 }
 
 Du1906AudioCodec::~Du1906AudioCodec() {
@@ -295,6 +335,66 @@ void Du1906AudioCodec::InitEs7243(uint8_t addr, const char* label) {
         ESP_LOGI(kTag, "ES7243 (%s) initialized at 7-bit I2C addr 0x%02x", label, addr);
     } else {
         ESP_LOGW(kTag, "ES7243 (%s) not detected at 0x%02x", label, addr);
+    }
+    i2c_master_bus_rm_device(dev);
+}
+
+void Du1906AudioCodec::InitEs7243e(uint8_t addr) {
+    if (i2c_bus_ == nullptr || addr == 0) {
+        return;
+    }
+    i2c_master_dev_handle_t dev = nullptr;
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = 100000,
+        .scl_wait_us = 0,
+        .flags = {},
+    };
+    if (i2c_master_bus_add_device(i2c_bus_, &dev_cfg, &dev) != ESP_OK) {
+        ESP_LOGW(kTag, "Failed adding ES7243E I2C device at 0x%02x", addr);
+        return;
+    }
+
+    static constexpr uint8_t kSeq[][2] = {
+        // Soft reset & clock prep (from espressif__esp_codec_dev es7243e.c)
+        {0x01, 0x3A}, {0x00, 0x80}, {0xF9, 0x00}, {0x04, 0x02},
+        {0x04, 0x01}, {0xF9, 0x01}, {0x00, 0x1E}, {0x01, 0x00},
+        // Slave I2S clock & format config (SCLK/LRCK supplied by DU1906 DSP)
+        {0x02, 0x00}, {0x03, 0x20}, {0x04, 0x01}, {0x0D, 0x00},
+        {0x05, 0x00}, {0x06, 0x03}, {0x07, 0x00}, {0x08, 0xFF},
+        // Analog bias & ADC config
+        {0x09, 0xCA}, {0x0A, 0x85}, {0x0B, 0x00}, {0x0E, 0xBF},
+        {0x0F, 0x80}, {0x14, 0x0C}, {0x15, 0x0C}, {0x17, 0x02},
+        {0x18, 0x26}, {0x19, 0x77}, {0x1A, 0xF4}, {0x1B, 0x66},
+        {0x1C, 0x44}, {0x1E, 0x00}, {0x1F, 0x0C},
+        // Power up ADC in slave mode with +30 dB PGA gain on both mics
+        {0xF9, 0x00}, {0x04, 0x01}, {0x17, 0x01},
+        {0x20, 0x1A}, {0x21, 0x1A},
+        {0x00, 0x80}, {0x01, 0x3A}, {0x16, 0x3F}, {0x16, 0x00},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(kSeq) / sizeof(kSeq[0]); ++i) {
+        if (i2c_master_transmit(dev, kSeq[i], 2, 50) != ESP_OK) {
+            ESP_LOGW(kTag, "ES7243E write failed at 0x%02x step=%u reg=0x%02x", addr,
+                     static_cast<unsigned>(i), kSeq[i][0]);
+            ok = false;
+            break;
+        }
+    }
+    if (ok) {
+        auto read_reg = [dev](uint8_t r) -> uint8_t {
+            uint8_t v = 0;
+            i2c_master_transmit_receive(dev, &r, 1, &v, 1, 50);
+            return v;
+        };
+        ESP_LOGI(kTag,
+                 "ES7243E initialized at 0x%02x (r00=%02x r01=%02x r16=%02x r17=%02x "
+                 "r20=%02x r21=%02x)",
+                 addr, read_reg(0x00), read_reg(0x01), read_reg(0x16), read_reg(0x17),
+                 read_reg(0x20), read_reg(0x21));
+    } else {
+        ESP_LOGW(kTag, "ES7243E init failed at 0x%02x", addr);
     }
     i2c_master_bus_rm_device(dev);
 }

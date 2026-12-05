@@ -762,9 +762,18 @@ void Du1906DspDriver::WakeupTaskEntry(void* arg) {
 
 void Du1906DspDriver::WakeupTaskLoop() {
     uint8_t ev = 0;
+    bool logged_heartbeat = false;
+    uint32_t irq_hits = 0;
     while (irq_running_) {
-        if (xQueueReceive(irq_queue_, &ev, portMAX_DELAY) != pdTRUE || ev == 0 || !irq_running_) {
+        const BaseType_t got_ev = xQueueReceive(irq_queue_, &ev, pdMS_TO_TICKS(150));
+        if (!irq_running_) {
             break;
+        }
+        if (got_ev == pdTRUE) {
+            if (ev == 0) {
+                break;
+            }
+            ++irq_hits;
         }
         uint32_t dsp_cnt = 0;
         if (!ReadReg(reg_info_.dsp_cmd_cnt_reg, &dsp_cnt)) {
@@ -786,25 +795,47 @@ void Du1906DspDriver::WakeupTaskLoop() {
                 static_cast<uint16_t>(raw[10]) | (static_cast<uint16_t>(raw[11]) << 8);
             const uint32_t payload_addr = DecodeDataLittleEndian(raw + 12);
 
-            if (type == 1 && on_wakeup_ && payload_len >= 5 && payload_len < 1024) {
-                char* json_buf = static_cast<char*>(heap_caps_malloc(payload_len + 1, MALLOC_CAP_8BIT));
-                if (json_buf != nullptr) {
-                    if (ReadMemory(payload_addr, reinterpret_cast<uint8_t*>(json_buf), payload_len)) {
-                        json_buf[payload_len] = '\0';
-                        std::string word = "小度小度";
-                        cJSON* root = cJSON_Parse(json_buf);
-                        if (root != nullptr) {
-                            cJSON* wp = cJSON_GetObjectItem(root, "wakeup_words");
-                            if (cJSON_IsString(wp) && wp->valuestring != nullptr &&
-                                wp->valuestring[0] != '\0') {
-                                word = wp->valuestring;
+            if (type == 2) {
+                if (!logged_heartbeat) {
+                    ESP_LOGI(kTag, "DSP heartbeat active (cnt=%lu irq_hits=%lu)",
+                             static_cast<unsigned long>(dsp_cnt),
+                             static_cast<unsigned long>(irq_hits));
+                    logged_heartbeat = true;
+                }
+            } else {
+                ESP_LOGI(kTag,
+                         "DSP event: type=%u len=%u addr_or_val=0x%08lx (cnt=%lu irq_hits=%lu)",
+                         type, payload_len, static_cast<unsigned long>(payload_addr),
+                         static_cast<unsigned long>(dsp_cnt),
+                         static_cast<unsigned long>(irq_hits));
+            }
+
+            if (type == 1 && on_wakeup_) {
+                if (payload_len >= 5 && payload_len < 1024) {
+                    char* json_buf =
+                        static_cast<char*>(heap_caps_malloc(payload_len + 1, MALLOC_CAP_8BIT));
+                    if (json_buf != nullptr) {
+                        if (ReadMemory(payload_addr, reinterpret_cast<uint8_t*>(json_buf),
+                                       payload_len)) {
+                            json_buf[payload_len] = '\0';
+                            std::string word = "小度小度";
+                            cJSON* root = cJSON_Parse(json_buf);
+                            if (root != nullptr) {
+                                cJSON* wp = cJSON_GetObjectItem(root, "wakeup_words");
+                                if (cJSON_IsString(wp) && wp->valuestring != nullptr &&
+                                    wp->valuestring[0] != '\0') {
+                                    word = wp->valuestring;
+                                }
+                                cJSON_Delete(root);
                             }
-                            cJSON_Delete(root);
+                            ESP_LOGI(kTag, "DSP wakeup event: %s", word.c_str());
+                            on_wakeup_(word);
                         }
-                        ESP_LOGI(kTag, "DSP wakeup event: %s", word.c_str());
-                        on_wakeup_(word);
+                        heap_caps_free(json_buf);
                     }
-                    heap_caps_free(json_buf);
+                } else {
+                    ESP_LOGI(kTag, "DSP wakeup event (inline/default): 小度小度");
+                    on_wakeup_("小度小度");
                 }
             }
         }
@@ -868,6 +899,9 @@ bool Du1906DspDriver::StartWakeupListener(std::function<void(const std::string&)
 
     if (!SendHostCommand(kHostCmdStartWakeup, 4, 0)) {
         ESP_LOGW(kTag, "Failed sending start-wakeup command to DSP");
+    } else {
+        ESP_LOGI(kTag, "Wakeup listener started (irq=GPIO%d init_dsp_cmd_cnt=%lu)",
+                 config_.irq_pin, static_cast<unsigned long>(sdk_read_cmd_cnt_));
     }
     return true;
 }

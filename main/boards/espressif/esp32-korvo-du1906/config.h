@@ -33,6 +33,7 @@
 
 // Live-verified on Cupid hardware: GPIO2 enables TAS5805M at 0x2E, and 0x10 is ES7243E.
 #define AUDIO_CODEC_PA_PIN             GPIO_NUM_2
+#define AUDIO_CODEC_ES7243E_ADDR       0x10  // 8-bit 0x20 (dual-mic ADC -> DU1906 DSP)
 #define AUDIO_CODEC_ES7243_LINEIN_ADDR 0
 #define AUDIO_CODEC_ES7243_AECREF_ADDR 0
 #else
@@ -52,6 +53,7 @@
 #define AUDIO_I2S_GPIO_DIN       I2S_GPIO_UNUSED
 
 #define AUDIO_CODEC_PA_PIN             GPIO_NUM_12
+#define AUDIO_CODEC_ES7243E_ADDR       0
 #define AUDIO_CODEC_ES7243_LINEIN_ADDR 0x12  // 8-bit 0x24
 #define AUDIO_CODEC_ES7243_AECREF_ADDR 0x13  // 8-bit 0x26
 #endif
