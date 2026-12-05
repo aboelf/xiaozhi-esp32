@@ -1,0 +1,355 @@
+#include "du1906_audio_codec.h"
+#include "tas5805m_reg_cfg.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include <driver/i2s_common.h>
+#include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+namespace {
+constexpr const char* kTag = "Du1906Codec";
+constexpr uint8_t kTasRegBook = 0x00;
+constexpr uint8_t kTasRegDeviceCtrl2 = 0x03;
+constexpr uint8_t kTasRegMasterVol = 0x4C;
+constexpr uint8_t kTasRegPage = 0x7F;
+}  // namespace
+
+Du1906AudioCodec::Du1906AudioCodec(i2c_master_bus_handle_t i2c_bus, Du1906DspDriver* dsp,
+                                   int input_sample_rate, int output_sample_rate,
+                                   gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
+                                   gpio_num_t pa_pin, uint8_t tas5805m_addr,
+                                   uint8_t es7243_linein_addr, uint8_t es7243_aecref_addr)
+    : i2c_bus_(i2c_bus), dsp_(dsp), pa_pin_(pa_pin) {
+    duplex_ = false;
+    input_reference_ = false;
+    input_sample_rate_ = input_sample_rate;
+    output_sample_rate_ = output_sample_rate;
+    input_channels_ = 1;
+    output_channels_ = 1;
+
+    InitI2sTx(bclk, ws, dout);
+    InitTas5805m(tas5805m_addr);
+    InitEs7243(es7243_linein_addr, "LineIn");
+    InitEs7243(es7243_aecref_addr, "AecRef");
+}
+
+Du1906AudioCodec::~Du1906AudioCodec() {
+    if (dsp_ != nullptr) {
+        dsp_->ClosePcm0();
+    }
+    if (tx_handle_ != nullptr) {
+        i2s_channel_disable(tx_handle_);
+        i2s_del_channel(tx_handle_);
+        tx_handle_ = nullptr;
+    }
+    if (tas5805m_dev_ != nullptr) {
+        i2c_master_bus_rm_device(tas5805m_dev_);
+        tas5805m_dev_ = nullptr;
+    }
+}
+
+void Du1906AudioCodec::InitI2sTx(gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout) {
+    i2s_chan_config_t chan_cfg = {
+        .id = XIAOZHI_I2S_PORT(0),
+        .role = I2S_ROLE_MASTER,
+        .dma_desc_num = AUDIO_CODEC_DMA_DESC_NUM,
+        .dma_frame_num = AUDIO_CODEC_DMA_FRAME_NUM,
+        .auto_clear_after_cb = true,
+        .auto_clear_before_cb = false,
+        .intr_priority = 0,
+    };
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle_, nullptr));
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = {
+            .sample_rate_hz = static_cast<uint32_t>(output_sample_rate_),
+            .clk_src = I2S_CLK_SRC_DEFAULT,
+#if SOC_I2S_HW_VERSION_2
+            .ext_clk_freq_hz = 0,
+#endif
+            .mclk_multiple = I2S_MCLK_MULTIPLE_256,
+        },
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
+                                                        I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = bclk,
+            .ws = ws,
+            .dout = dout,
+            .din = I2S_GPIO_UNUSED,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        },
+    };
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
+    ESP_LOGI(kTag, "I2S0 TX initialized (BCK=%d WS=%d DOUT=%d rate=%d)", bclk, ws, dout,
+             output_sample_rate_);
+}
+
+bool Du1906AudioCodec::TasWriteReg(uint8_t reg, uint8_t val) {
+    if (tas5805m_dev_ == nullptr) {
+        return false;
+    }
+    uint8_t buf[2] = {reg, val};
+    return i2c_master_transmit(tas5805m_dev_, buf, sizeof(buf), 100) == ESP_OK;
+}
+
+bool Du1906AudioCodec::TasReadReg(uint8_t reg, uint8_t* val) {
+    if (tas5805m_dev_ == nullptr || val == nullptr) {
+        return false;
+    }
+    return i2c_master_transmit_receive(tas5805m_dev_, &reg, 1, val, 1, 100) == ESP_OK;
+}
+
+void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
+    if (pa_pin_ != GPIO_NUM_NC) {
+        gpio_config_t io_conf = {};
+        io_conf.pin_bit_mask = 1ULL << pa_pin_;
+        io_conf.mode = GPIO_MODE_OUTPUT;
+        io_conf.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&io_conf);
+        gpio_set_level(pa_pin_, 0);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        gpio_set_level(pa_pin_, 1);
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+
+    if (i2c_bus_ == nullptr) {
+        return;
+    }
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = 400000,
+        .scl_wait_us = 0,
+        .flags = {},
+    };
+    if (i2c_master_bus_add_device(i2c_bus_, &dev_cfg, &tas5805m_dev_) != ESP_OK) {
+        ESP_LOGW(kTag, "Failed adding TAS5805M I2C device at 0x%02x", addr);
+        return;
+    }
+
+    const size_t total = sizeof(tas5805m_registers) / sizeof(tas5805m_registers[0]);
+    bool ok = true;
+    for (size_t i = 0; i < total; ++i) {
+        const uint8_t reg = tas5805m_registers[i].offset;
+        const uint8_t val = tas5805m_registers[i].value;
+        if (reg == CFG_META_SWITCH) {
+            continue;
+        }
+        if (reg == CFG_META_DELAY) {
+            if (val > 0) {
+                vTaskDelay(pdMS_TO_TICKS(val));
+            }
+            continue;
+        }
+        if (reg == CFG_META_BURST) {
+            i += (val / 2) + 1;
+            continue;
+        }
+        if (reg == CFG_END_1 && i + 2 < total && tas5805m_registers[i + 1].offset == CFG_END_2 &&
+            tas5805m_registers[i + 2].offset == CFG_END_3) {
+            break;
+        }
+        if (!TasWriteReg(reg, val)) {
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok) {
+        tas5805m_ready_ = true;
+        ESP_LOGI(kTag, "TAS5805M initialized at 7-bit I2C addr 0x%02x", addr);
+    } else {
+        ESP_LOGW(kTag, "TAS5805M init NACK at 0x%02x; falling back to software I2S volume", addr);
+        i2c_master_bus_rm_device(tas5805m_dev_);
+        tas5805m_dev_ = nullptr;
+    }
+}
+
+void Du1906AudioCodec::InitEs7243(uint8_t addr, const char* label) {
+    if (i2c_bus_ == nullptr || addr == 0) {
+        return;
+    }
+    i2c_master_dev_handle_t dev = nullptr;
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = 100000,
+        .scl_wait_us = 0,
+        .flags = {},
+    };
+    if (i2c_master_bus_add_device(i2c_bus_, &dev_cfg, &dev) != ESP_OK) {
+        return;
+    }
+
+    static constexpr uint8_t kSeq[][2] = {
+        {0x00, 0x01}, {0x06, 0x00}, {0x05, 0x1B},
+        {0x01, 0x0C}, {0x08, 0x43}, {0x05, 0x13},
+    };
+    bool ok = true;
+    for (const auto& pair : kSeq) {
+        if (i2c_master_transmit(dev, pair, 2, 50) != ESP_OK) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok) {
+        ESP_LOGI(kTag, "ES7243 (%s) initialized at 7-bit I2C addr 0x%02x", label, addr);
+    } else {
+        ESP_LOGW(kTag, "ES7243 (%s) not detected at 0x%02x", label, addr);
+    }
+    i2c_master_bus_rm_device(dev);
+}
+
+void Du1906AudioCodec::SetTasMute(bool mute) {
+    if (!tas5805m_ready_) {
+        return;
+    }
+    TasWriteReg(kTasRegBook, 0x00);
+    TasWriteReg(kTasRegPage, 0x00);
+    uint8_t val = 0x03;
+    if (TasReadReg(kTasRegDeviceCtrl2, &val)) {
+        if (mute) {
+            val |= 0x08;
+        } else {
+            val &= static_cast<uint8_t>(~0x08);
+        }
+        TasWriteReg(kTasRegDeviceCtrl2, val);
+    }
+}
+
+void Du1906AudioCodec::Start() {
+    AudioCodec::Start();
+    SetOutputVolume(output_volume_);
+}
+
+void Du1906AudioCodec::SetOutputVolume(int volume) {
+    int clamped = std::clamp(volume, 0, 100);
+    AudioCodec::SetOutputVolume(clamped);
+    if (tas5805m_ready_) {
+        std::lock_guard<std::mutex> lock(data_if_mutex_);
+        TasWriteReg(kTasRegBook, 0x00);
+        TasWriteReg(kTasRegPage, 0x00);
+        const size_t idx = static_cast<size_t>(clamped / 5);
+        const size_t max_idx = (sizeof(tas5805m_volume) / sizeof(tas5805m_volume[0])) - 1;
+        TasWriteReg(kTasRegMasterVol, tas5805m_volume[std::min(idx, max_idx)]);
+    }
+}
+
+void Du1906AudioCodec::EnableInput(bool enable) {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    if (enable == input_enabled_) {
+        return;
+    }
+    rx_fifo_count_ = 0;
+    if (dsp_ != nullptr && dsp_->IsReady()) {
+        if (enable) {
+            dsp_->OpenPcm0();
+        } else {
+            dsp_->ClosePcm0();
+        }
+    }
+    AudioCodec::EnableInput(enable);
+}
+
+void Du1906AudioCodec::EnableOutput(bool enable) {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    if (enable == output_enabled_) {
+        return;
+    }
+    if (enable) {
+        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+        SetTasMute(false);
+    } else {
+        SetTasMute(true);
+        ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+    }
+    AudioCodec::EnableOutput(enable);
+}
+
+int Du1906AudioCodec::Write(const int16_t* data, int samples) {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    if (!output_enabled_ || tx_handle_ == nullptr || data == nullptr || samples <= 0) {
+        return 0;
+    }
+
+    const size_t stereo_samples = static_cast<size_t>(samples) * 2;
+    if (tx_stereo_buf_.size() < stereo_samples) {
+        tx_stereo_buf_.resize(stereo_samples);
+    }
+
+    if (tas5805m_ready_) {
+        for (int i = 0; i < samples; ++i) {
+            const int16_t s = data[i];
+            tx_stereo_buf_[i * 2] = s;
+            tx_stereo_buf_[i * 2 + 1] = s;
+        }
+    } else {
+        const int32_t scale =
+            static_cast<int32_t>(std::pow(static_cast<double>(output_volume_) / 100.0, 2.0) * 65536.0);
+        for (int i = 0; i < samples; ++i) {
+            int32_t v = static_cast<int32_t>((static_cast<int64_t>(data[i]) * scale) >> 16);
+            v = std::clamp<int32_t>(v, INT16_MIN, INT16_MAX);
+            const int16_t s = static_cast<int16_t>(v);
+            tx_stereo_buf_[i * 2] = s;
+            tx_stereo_buf_[i * 2 + 1] = s;
+        }
+    }
+
+    size_t bytes_written = 0;
+    esp_err_t ret = i2s_channel_write(tx_handle_, tx_stereo_buf_.data(),
+                                      stereo_samples * sizeof(int16_t), &bytes_written, portMAX_DELAY);
+    if (ret != ESP_OK) {
+        return 0;
+    }
+    return static_cast<int>(bytes_written / (2 * sizeof(int16_t)));
+}
+
+int Du1906AudioCodec::Read(int16_t* dest, int samples) {
+    if (dest == nullptr || samples <= 0) {
+        return 0;
+    }
+    if (dsp_ == nullptr || !dsp_->IsReady()) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        return 0;
+    }
+
+    const size_t wanted = std::min(static_cast<size_t>(samples), kRxFifoCapacity);
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(120);
+
+    while (rx_fifo_count_ < wanted) {
+        const int got = dsp_->ReadPcm0Frame(pcm_frame_buf_);
+        if (got > 0) {
+            const size_t room = kRxFifoCapacity - rx_fifo_count_;
+            const size_t to_copy = std::min(static_cast<size_t>(got), room);
+            std::memcpy(rx_fifo_ + rx_fifo_count_, pcm_frame_buf_, to_copy * sizeof(int16_t));
+            rx_fifo_count_ += to_copy;
+        } else if (got == 0) {
+            if (xTaskGetTickCount() >= deadline) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(4));
+        } else {
+            return 0;
+        }
+    }
+
+    if (rx_fifo_count_ < wanted) {
+        return 0;
+    }
+    std::memcpy(dest, rx_fifo_, wanted * sizeof(int16_t));
+    const size_t remaining = rx_fifo_count_ - wanted;
+    if (remaining > 0) {
+        std::memmove(rx_fifo_, rx_fifo_ + wanted, remaining * sizeof(int16_t));
+    }
+    rx_fifo_count_ = remaining;
+    return static_cast<int>(wanted);
+}

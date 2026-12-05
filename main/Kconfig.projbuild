@@ -208,6 +208,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_ELECTRON_BOT
         bool "ElectronBot"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_ESP32_KORVO_DU1906
+        bool "Espressif ESP32-Korvo-DU1906"
+        depends on IDF_TARGET_ESP32
     config BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD
         bool "Espressif ESP32-P4/P4X-Function-EV-Board"
         depends on IDF_TARGET_ESP32P4
@@ -1247,5 +1250,12 @@ menu "TAIJIPAI_S3_CONFIG"
     help
         启动双声道
 endmenu
+
+config DU1906_DSP_PINOUT_CUPID
+    bool "Use Cupid v2 DSP SPI/RST/IRQ pinout"
+    default n
+    depends on BOARD_TYPE_ESP32_KORVO_DU1906
+    help
+        Select Cupid v2 DU1906 DSP SPI/RST/IRQ GPIO mapping instead of Korvo-DU1906.
 
 endmenu
