@@ -23,13 +23,12 @@
 #define DSP_RESET_GPIO           GPIO_NUM_21
 #define DSP_IRQ_GPIO             GPIO_NUM_35
 
-// Note: Cupid board I2S0/PA sources are absent in the du1906 repo; GPIO 4 & 13
-// are used by DSP SPI above, so avoid pin conflict with placeholder pins until
-// hardware-probed.
+// Cupid v2 I2S0 Speaker Output & PA (hardware-verified on live Cupid v2 speaker:
+// 48 kHz / 64fs BCLK locked on TAS5805M 0x2E, zero clock/channel faults).
 #define AUDIO_I2S_GPIO_MCLK      I2S_GPIO_UNUSED
-#define AUDIO_I2S_GPIO_BCLK      GPIO_NUM_25
-#define AUDIO_I2S_GPIO_WS        GPIO_NUM_26
-#define AUDIO_I2S_GPIO_DOUT      GPIO_NUM_16
+#define AUDIO_I2S_GPIO_BCLK      GPIO_NUM_5
+#define AUDIO_I2S_GPIO_WS        GPIO_NUM_25
+#define AUDIO_I2S_GPIO_DOUT      GPIO_NUM_26
 #define AUDIO_I2S_GPIO_DIN       I2S_GPIO_UNUSED
 
 // Live-verified on Cupid hardware: GPIO2 enables TAS5805M at 0x2E, and 0x10 is ES7243E.
