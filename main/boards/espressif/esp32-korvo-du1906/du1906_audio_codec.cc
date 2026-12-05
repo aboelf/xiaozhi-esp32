@@ -77,16 +77,29 @@ Du1906AudioCodec::Du1906AudioCodec(i2c_master_bus_handle_t i2c_bus, Du1906DspDri
     output_channels_ = 1;
 
     tx_stereo_buf_.reserve(static_cast<size_t>(output_sample_rate_) / 1000 * 60 * 2);
-    InitI2sTx(bclk, ws, dout);
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+    ProbeCupidPaEnable();
+#endif
+    if (pa_pin_ != GPIO_NUM_NC && (pa_pin_ == bclk || pa_pin_ == ws || pa_pin_ == dout)) {
+        ESP_LOGW(kTag,
+                 "Discovered PA_ENABLE GPIO%d overlaps placeholder I2S pin; skipping I2S0 TX init",
+                 pa_pin_);
+    } else {
+        InitI2sTx(bclk, ws, dout);
+    }
     // TAS5805M must receive active I2S BCLK/WS clocks before DSP/play-mode I2C writes.
-    ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
-    vTaskDelay(pdMS_TO_TICKS(10));
+    if (tx_handle_ != nullptr) {
+        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     InitTas5805m(tas5805m_addr);
     if (tas5805m_ready_) {
         std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
         SetTasMute(true);
     }
-    ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+    if (tx_handle_ != nullptr) {
+        ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+    }
     InitEs7243(es7243_linein_addr, "LineIn");
     InitEs7243(es7243_aecref_addr, "AecRef");
 }
@@ -166,6 +179,50 @@ bool Du1906AudioCodec::TasReadReg(uint8_t reg, uint8_t* val) {
     }
     return i2c_master_transmit_receive(tas5805m_dev_, &reg, 1, val, 1, 100) == ESP_OK;
 }
+
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+void Du1906AudioCodec::ProbeCupidPaEnable() {
+    if (i2c_bus_ == nullptr) {
+        return;
+    }
+    // Probe only currently-LOW unused output GPIOs so high power-latch/pullup pins stay untouched.
+    static constexpr gpio_num_t kCandidates[] = {
+        GPIO_NUM_12, GPIO_NUM_2,  GPIO_NUM_16, GPIO_NUM_25,
+        GPIO_NUM_26, GPIO_NUM_32, GPIO_NUM_33,
+    };
+    for (gpio_num_t pin : kCandidates) {
+        gpio_config_t io_conf = {};
+        io_conf.pin_bit_mask = 1ULL << pin;
+        io_conf.mode = GPIO_MODE_OUTPUT;
+        io_conf.intr_type = GPIO_INTR_DISABLE;
+        if (gpio_config(&io_conf) != ESP_OK) {
+            continue;
+        }
+        gpio_set_level(pin, 1);
+        vTaskDelay(pdMS_TO_TICKS(25));
+
+        uint8_t discovered = 0;
+        for (uint8_t a = 0x08; a <= 0x77; ++a) {
+            if (a == 0x10) {
+                continue;
+            }
+            if (i2c_master_probe(i2c_bus_, a, 15) == ESP_OK) {
+                discovered = a;
+                break;
+            }
+        }
+        if (discovered != 0) {
+            ESP_LOGW(kTag, ">>> Cupid PA_ENABLE found: GPIO%d -> revealed I2C 0x%02x <<<", pin,
+                     discovered);
+            pa_pin_ = pin;
+            return;
+        }
+        gpio_set_level(pin, 0);
+        gpio_reset_pin(pin);
+    }
+    ESP_LOGI(kTag, "Cupid PA_ENABLE probe: no new I2C device revealed on low candidate GPIOs");
+}
+#endif
 
 void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
     if (pa_pin_ != GPIO_NUM_NC) {
@@ -394,8 +451,10 @@ void Du1906AudioCodec::EnableOutput(bool enable) {
         return;
     }
     if (enable) {
-        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
-        vTaskDelay(pdMS_TO_TICKS(5));
+        if (tx_handle_ != nullptr) {
+            ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
         {
             std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
             RecoverTasPlayState();
@@ -405,7 +464,9 @@ void Du1906AudioCodec::EnableOutput(bool enable) {
             std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
             SetTasMute(true);
         }
-        ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+        if (tx_handle_ != nullptr) {
+            ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+        }
     }
     AudioCodec::EnableOutput(enable);
 }

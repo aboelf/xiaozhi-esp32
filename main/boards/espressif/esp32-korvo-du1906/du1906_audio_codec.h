@@ -53,6 +53,9 @@ private:
 
     void InitI2sTx(gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout);
     void InitTas5805m(uint8_t addr);
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+    void ProbeCupidPaEnable();
+#endif
     void InitEs7243(uint8_t addr, const char* label);
     bool TasWriteReg(uint8_t reg, uint8_t val);
     bool TasReadReg(uint8_t reg, uint8_t* val);
