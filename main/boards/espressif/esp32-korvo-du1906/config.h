@@ -31,6 +31,11 @@
 #define AUDIO_I2S_GPIO_WS        GPIO_NUM_26
 #define AUDIO_I2S_GPIO_DOUT      GPIO_NUM_16
 #define AUDIO_I2S_GPIO_DIN       I2S_GPIO_UNUSED
+
+// Live-verified on Cupid hardware: GPIO2 enables TAS5805M at 0x2E, and 0x10 is ES7243E.
+#define AUDIO_CODEC_PA_PIN             GPIO_NUM_2
+#define AUDIO_CODEC_ES7243_LINEIN_ADDR 0
+#define AUDIO_CODEC_ES7243_AECREF_ADDR 0
 #else
 // Reverse-engineered from du1906/components/bds_light/lib/libbds_light_sdk.a
 #define DSP_SPI_MOSI_PIN         GPIO_NUM_33
@@ -46,15 +51,16 @@
 #define AUDIO_I2S_GPIO_WS        GPIO_NUM_13
 #define AUDIO_I2S_GPIO_DOUT      GPIO_NUM_16
 #define AUDIO_I2S_GPIO_DIN       I2S_GPIO_UNUSED
+
+#define AUDIO_CODEC_PA_PIN             GPIO_NUM_12
+#define AUDIO_CODEC_ES7243_LINEIN_ADDR 0x12  // 8-bit 0x24
+#define AUDIO_CODEC_ES7243_AECREF_ADDR 0x13  // 8-bit 0x26
 #endif
 
 // Codec & Power Amplifier I2C (7-bit addresses on I2C_NUM_0)
 #define AUDIO_CODEC_I2C_SDA_PIN        GPIO_NUM_18
 #define AUDIO_CODEC_I2C_SCL_PIN        GPIO_NUM_23
-#define AUDIO_CODEC_PA_PIN             GPIO_NUM_12
 #define AUDIO_CODEC_TAS5805M_ADDR      0x2E  // 8-bit 0x5C
-#define AUDIO_CODEC_ES7243_LINEIN_ADDR 0x12  // 8-bit 0x24
-#define AUDIO_CODEC_ES7243_AECREF_ADDR 0x13  // 8-bit 0x26
 
 // Buttons: GPIO36 (ADC1_CH0) 4-key resistor ladder + fallback GPIO0 BOOT key
 #define BOOT_BUTTON_GPIO         GPIO_NUM_0

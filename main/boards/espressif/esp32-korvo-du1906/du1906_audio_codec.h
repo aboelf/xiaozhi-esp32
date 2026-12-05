@@ -38,6 +38,7 @@ private:
     gpio_num_t pa_pin_ = GPIO_NUM_NC;
 
     bool tas5805m_ready_ = false;
+    bool logged_play_diag_ = false;
     std::mutex tx_mutex_;
     std::mutex rx_mutex_;
     std::mutex i2c_mutex_;
@@ -52,9 +53,12 @@ private:
     int16_t pcm_frame_buf_[Du1906DspDriver::kPcmFrameSamples] = {};
 
     void InitI2sTx(gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout);
-    void InitTas5805m(uint8_t addr);
+    bool PowerOnPaAndAttachTas(uint8_t addr);
+    void InitTas5805m();
+    void LogTas5805mDiag(const char* stage);
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
-    void ProbeCupidPaEnable();
+    bool ProbeCupidI2sClock(gpio_num_t* bclk, gpio_num_t* ws);
+    void ProbeCupidI2sDout(gpio_num_t bclk, gpio_num_t ws, gpio_num_t* dout);
 #endif
     void InitEs7243(uint8_t addr, const char* label);
     bool TasWriteReg(uint8_t reg, uint8_t val);

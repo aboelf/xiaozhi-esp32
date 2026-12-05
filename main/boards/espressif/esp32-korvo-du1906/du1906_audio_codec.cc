@@ -13,11 +13,23 @@
 
 namespace {
 constexpr const char* kTag = "Du1906Codec";
-constexpr uint8_t kTasRegBook = 0x00;
+constexpr uint8_t kTasRegPage = 0x00;
 constexpr uint8_t kTasRegDeviceCtrl2 = 0x03;
+constexpr uint8_t kTasRegSapCtrl1 = 0x33;
+constexpr uint8_t kTasRegFsMon = 0x37;
+constexpr uint8_t kTasRegBckMon = 0x38;
+constexpr uint8_t kTasRegClkdetStatus = 0x39;
 constexpr uint8_t kTasRegMasterVol = 0x4C;
+constexpr uint8_t kTasRegAutomuteCtrl = 0x50;
+constexpr uint8_t kTasRegAutomuteTime = 0x51;
+constexpr uint8_t kTasRegPowerState = 0x68;
+constexpr uint8_t kTasRegAutomuteState = 0x69;
+constexpr uint8_t kTasRegChanFault = 0x70;
+constexpr uint8_t kTasRegGlobalFault1 = 0x71;
+constexpr uint8_t kTasRegGlobalFault2 = 0x72;
+constexpr uint8_t kTasRegOtWarning = 0x73;
 constexpr uint8_t kTasRegFaultClear = 0x78;
-constexpr uint8_t kTasRegPage = 0x7F;
+constexpr uint8_t kTasRegBook = 0x7F;
 
 void DumpI2cChipRegs(i2c_master_bus_handle_t bus, uint8_t addr) {
     i2c_master_dev_handle_t dev = nullptr;
@@ -77,22 +89,49 @@ Du1906AudioCodec::Du1906AudioCodec(i2c_master_bus_handle_t i2c_bus, Du1906DspDri
     output_channels_ = 1;
 
     tx_stereo_buf_.reserve(static_cast<size_t>(output_sample_rate_) / 1000 * 60 * 2);
+    InitI2sTx(bclk, ws, dout);
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
-    ProbeCupidPaEnable();
-#endif
-    if (pa_pin_ != GPIO_NUM_NC && (pa_pin_ == bclk || pa_pin_ == ws || pa_pin_ == dout)) {
-        ESP_LOGW(kTag,
-                 "Discovered PA_ENABLE GPIO%d overlaps placeholder I2S pin; skipping I2S0 TX init",
-                 pa_pin_);
-    } else {
-        InitI2sTx(bclk, ws, dout);
+    const bool tas_attached = PowerOnPaAndAttachTas(tas5805m_addr);
+    bool clk_locked = false;
+    if (tas_attached && tx_handle_ != nullptr) {
+        if (dout != GPIO_NUM_NC && dout != I2S_GPIO_UNUSED) {
+            gpio_reset_pin(dout);
+        }
+        clk_locked = ProbeCupidI2sClock(&bclk, &ws);
+        if (!clk_locked) {
+            i2s_std_gpio_config_t restore_cfg = {
+                .mclk = I2S_GPIO_UNUSED,
+                .bclk = bclk,
+                .ws = ws,
+                .dout = dout,
+                .din = I2S_GPIO_UNUSED,
+                .invert_flags = {
+                    .mclk_inv = false,
+                    .bclk_inv = false,
+                    .ws_inv = false,
+                },
+            };
+            ESP_ERROR_CHECK(i2s_channel_reconfig_std_gpio(tx_handle_, &restore_cfg));
+            ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    } else if (tx_handle_ != nullptr) {
+        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
+    InitTas5805m();
+    if (tas5805m_ready_ && clk_locked && tx_handle_ != nullptr) {
+        ProbeCupidI2sDout(bclk, ws, &dout);
+    }
+#else
+    PowerOnPaAndAttachTas(tas5805m_addr);
     // TAS5805M must receive active I2S BCLK/WS clocks before DSP/play-mode I2C writes.
     if (tx_handle_ != nullptr) {
         ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    InitTas5805m(tas5805m_addr);
+    InitTas5805m();
+#endif
     if (tas5805m_ready_) {
         std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
         SetTasMute(true);
@@ -180,51 +219,7 @@ bool Du1906AudioCodec::TasReadReg(uint8_t reg, uint8_t* val) {
     return i2c_master_transmit_receive(tas5805m_dev_, &reg, 1, val, 1, 100) == ESP_OK;
 }
 
-#if CONFIG_DU1906_DSP_PINOUT_CUPID
-void Du1906AudioCodec::ProbeCupidPaEnable() {
-    if (i2c_bus_ == nullptr) {
-        return;
-    }
-    // Probe only currently-LOW unused output GPIOs so high power-latch/pullup pins stay untouched.
-    static constexpr gpio_num_t kCandidates[] = {
-        GPIO_NUM_12, GPIO_NUM_2,  GPIO_NUM_16, GPIO_NUM_25,
-        GPIO_NUM_26, GPIO_NUM_32, GPIO_NUM_33,
-    };
-    for (gpio_num_t pin : kCandidates) {
-        gpio_config_t io_conf = {};
-        io_conf.pin_bit_mask = 1ULL << pin;
-        io_conf.mode = GPIO_MODE_OUTPUT;
-        io_conf.intr_type = GPIO_INTR_DISABLE;
-        if (gpio_config(&io_conf) != ESP_OK) {
-            continue;
-        }
-        gpio_set_level(pin, 1);
-        vTaskDelay(pdMS_TO_TICKS(25));
-
-        uint8_t discovered = 0;
-        for (uint8_t a = 0x08; a <= 0x77; ++a) {
-            if (a == 0x10) {
-                continue;
-            }
-            if (i2c_master_probe(i2c_bus_, a, 15) == ESP_OK) {
-                discovered = a;
-                break;
-            }
-        }
-        if (discovered != 0) {
-            ESP_LOGW(kTag, ">>> Cupid PA_ENABLE found: GPIO%d -> revealed I2C 0x%02x <<<", pin,
-                     discovered);
-            pa_pin_ = pin;
-            return;
-        }
-        gpio_set_level(pin, 0);
-        gpio_reset_pin(pin);
-    }
-    ESP_LOGI(kTag, "Cupid PA_ENABLE probe: no new I2C device revealed on low candidate GPIOs");
-}
-#endif
-
-void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
+bool Du1906AudioCodec::PowerOnPaAndAttachTas(uint8_t addr) {
     if (pa_pin_ != GPIO_NUM_NC) {
         gpio_config_t io_conf = {};
         io_conf.pin_bit_mask = 1ULL << pa_pin_;
@@ -238,7 +233,7 @@ void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
     }
 
     if (i2c_bus_ == nullptr) {
-        return;
+        return false;
     }
 
     char found[96] = {};
@@ -297,6 +292,299 @@ void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
     };
     if (i2c_master_bus_add_device(i2c_bus_, &dev_cfg, &tas5805m_dev_) != ESP_OK) {
         ESP_LOGW(kTag, "Failed adding TAS5805M I2C device at 0x%02x", actual_addr);
+        return false;
+    }
+    return true;
+}
+
+void Du1906AudioCodec::LogTas5805mDiag(const char* stage) {
+    if (tas5805m_dev_ == nullptr) {
+        return;
+    }
+    TasWriteReg(kTasRegPage, 0x00);
+    TasWriteReg(kTasRegBook, 0x00);
+    uint8_t ctrl2 = 0, sap1 = 0, fs = 0, bck = 0, clkdet = 0, vol = 0;
+    uint8_t pwr = 0, am = 0, flt0 = 0, flt1 = 0, flt2 = 0, ot = 0;
+    TasReadReg(kTasRegDeviceCtrl2, &ctrl2);
+    TasReadReg(kTasRegSapCtrl1, &sap1);
+    TasReadReg(kTasRegFsMon, &fs);
+    TasReadReg(kTasRegBckMon, &bck);
+    TasReadReg(kTasRegClkdetStatus, &clkdet);
+    TasReadReg(kTasRegMasterVol, &vol);
+    TasReadReg(kTasRegPowerState, &pwr);
+    TasReadReg(kTasRegAutomuteState, &am);
+    TasReadReg(kTasRegChanFault, &flt0);
+    TasReadReg(kTasRegGlobalFault1, &flt1);
+    TasReadReg(kTasRegGlobalFault2, &flt2);
+    TasReadReg(kTasRegOtWarning, &ot);
+    ESP_LOGI(kTag,
+             "TAS5805M[%s] ctrl2=0x%02x sap1=0x%02x fs=0x%02x bck=0x%02x clk=0x%02x "
+             "vol=0x%02x pwr=0x%02x am=0x%02x flt=%02x,%02x,%02x,%02x",
+             stage, ctrl2, sap1, fs, bck, clkdet, vol, pwr, am, flt0, flt1, flt2, ot);
+}
+
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+bool Du1906AudioCodec::ProbeCupidI2sClock(gpio_num_t* bclk, gpio_num_t* ws) {
+    if (tas5805m_dev_ == nullptr || tx_handle_ == nullptr || bclk == nullptr || ws == nullptr) {
+        return false;
+    }
+    if (*bclk != GPIO_NUM_NC && *bclk != I2S_GPIO_UNUSED) {
+        gpio_reset_pin(*bclk);
+    }
+    if (*ws != GPIO_NUM_NC && *ws != I2S_GPIO_UNUSED) {
+        gpio_reset_pin(*ws);
+    }
+
+    // Put TAS5805M into HiZ with Book 0 / Page 0 active so FS_MON & BCK_MON update live.
+    TasWriteReg(kTasRegPage, 0x00);
+    TasWriteReg(kTasRegBook, 0x00);
+    TasWriteReg(kTasRegDeviceCtrl2, 0x02);
+    TasWriteReg(kTasRegFaultClear, 0x80);
+
+    const gpio_num_t init_bclk = *bclk;
+    const gpio_num_t init_ws = *ws;
+    auto try_pair = [&](gpio_num_t cb, gpio_num_t cw) -> bool {
+        if (cb == cw) {
+            return false;
+        }
+        i2s_std_gpio_config_t gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = cb,
+            .ws = cw,
+            .dout = I2S_GPIO_UNUSED,
+            .din = I2S_GPIO_UNUSED,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        };
+        if (i2s_channel_reconfig_std_gpio(tx_handle_, &gpio_cfg) != ESP_OK) {
+            return false;
+        }
+        if (i2s_channel_enable(tx_handle_) != ESP_OK) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(15));
+        TasWriteReg(kTasRegPage, 0x00);
+        TasWriteReg(kTasRegBook, 0x00);
+        TasWriteReg(kTasRegFaultClear, 0x80);
+        vTaskDelay(pdMS_TO_TICKS(5));
+
+        uint8_t fs = 0, bck = 0, clkdet = 0;
+        TasReadReg(kTasRegFsMon, &fs);
+        TasReadReg(kTasRegBckMon, &bck);
+        TasReadReg(kTasRegClkdetStatus, &clkdet);
+        if ((fs & 0x0F) == 0x09 && bck >= 0x20) {
+            ESP_LOGW(kTag,
+                     ">>> Cupid I2S CLOCK LOCKED: BCLK=GPIO%d WS=GPIO%d fs=0x%02x bck=0x%02x "
+                     "clkdet=0x%02x <<<",
+                     cb, cw, fs, bck, clkdet);
+            *bclk = cb;
+            *ws = cw;
+            return true;
+        }
+        if ((fs & 0x0F) != 0 || bck != 0) {
+            ESP_LOGI(kTag,
+                     "Cupid I2S partial: BCLK=GPIO%d WS=GPIO%d fs=0x%02x bck=0x%02x clkdet=0x%02x",
+                     cb, cw, fs, bck, clkdet);
+        }
+        i2s_channel_disable(tx_handle_);
+        gpio_reset_pin(cb);
+        gpio_reset_pin(cw);
+        return false;
+    };
+
+    // Check current placeholder (25, 26) first.
+    if (init_bclk != GPIO_NUM_NC && init_ws != GPIO_NUM_NC && try_pair(init_bclk, init_ws)) {
+        return true;
+    }
+
+    // Tier 1: low-at-boot safe pins.
+    static constexpr gpio_num_t kTier1[] = {
+        GPIO_NUM_25, GPIO_NUM_26, GPIO_NUM_16, GPIO_NUM_12,
+        GPIO_NUM_15, GPIO_NUM_32, GPIO_NUM_33,
+    };
+    for (gpio_num_t cb : kTier1) {
+        for (gpio_num_t cw : kTier1) {
+            if (cb == cw || (cb == init_bclk && cw == init_ws)) {
+                continue;
+            }
+            if (try_pair(cb, cw)) {
+                return true;
+            }
+        }
+    }
+
+    // Tier 2: include GPIO5 (internal pull-up at boot).
+    for (gpio_num_t p : kTier1) {
+        if (try_pair(GPIO_NUM_5, p) || try_pair(p, GPIO_NUM_5)) {
+            return true;
+        }
+    }
+
+    // Tier 3: high-at-boot pins (19, 22) only if Tier 1/2 failed.
+    ESP_LOGW(kTag, "Tier 1/2 found no I2S clock; probing high-boot pins 19/22...");
+    vTaskDelay(pdMS_TO_TICKS(30));
+    static constexpr gpio_num_t kTier12[] = {
+        GPIO_NUM_25, GPIO_NUM_26, GPIO_NUM_16, GPIO_NUM_12,
+        GPIO_NUM_15, GPIO_NUM_32, GPIO_NUM_33, GPIO_NUM_5,
+    };
+    static constexpr gpio_num_t kTier3[] = {GPIO_NUM_19, GPIO_NUM_22};
+    for (gpio_num_t h : kTier3) {
+        for (gpio_num_t p : kTier12) {
+            if (try_pair(h, p) || try_pair(p, h)) {
+                return true;
+            }
+        }
+    }
+    if (try_pair(GPIO_NUM_19, GPIO_NUM_22) || try_pair(GPIO_NUM_22, GPIO_NUM_19)) {
+        return true;
+    }
+
+    ESP_LOGW(kTag, "Cupid I2S clock probe: no lock found");
+    return false;
+}
+
+void Du1906AudioCodec::ProbeCupidI2sDout(gpio_num_t bclk, gpio_num_t ws, gpio_num_t* dout) {
+    if (!tas5805m_ready_ || tx_handle_ == nullptr || dout == nullptr) {
+        return;
+    }
+    TasWriteReg(kTasRegPage, 0x00);
+    TasWriteReg(kTasRegBook, 0x00);
+    TasWriteReg(kTasRegMasterVol, 0x48);
+    TasWriteReg(kTasRegDeviceCtrl2, 0x03);
+    TasWriteReg(kTasRegFaultClear, 0x80);
+    TasWriteReg(kTasRegAutomuteCtrl, 0x03);
+    TasWriteReg(kTasRegAutomuteTime, 0x00);
+    vTaskDelay(pdMS_TO_TICKS(80));
+
+    uint8_t automute_idle = 0;
+    TasReadReg(kTasRegAutomuteState, &automute_idle);
+    ESP_LOGI(kTag, "Cupid DOUT probe baseline automute(0x69)=0x%02x", automute_idle);
+
+    static constexpr gpio_num_t kDoutPool[] = {
+        GPIO_NUM_16, GPIO_NUM_25, GPIO_NUM_26, GPIO_NUM_12,
+        GPIO_NUM_15, GPIO_NUM_32, GPIO_NUM_33, GPIO_NUM_5,
+    };
+    gpio_num_t candidates[8] = {};
+    size_t total = 0;
+    for (gpio_num_t pin : kDoutPool) {
+        if (pin != bclk && pin != ws) {
+            candidates[total++] = pin;
+        }
+    }
+    if (total == 0) {
+        return;
+    }
+
+    // Build 20 ms 660 Hz stereo 32-bit sine chunk on heap (tx_stereo_buf_).
+    constexpr size_t kChunkFrames = 960;
+    constexpr size_t kChunkSamples = kChunkFrames * 2;
+    if (tx_stereo_buf_.size() < kChunkSamples) {
+        tx_stereo_buf_.resize(kChunkSamples);
+    }
+    constexpr double kTwoPi = 6.28318530717958647692;
+    for (size_t i = 0; i < kChunkFrames; ++i) {
+        const double phase = kTwoPi * 660.0 * static_cast<double>(i) / 48000.0;
+        const int32_t sample = static_cast<int32_t>(std::sin(phase) * 10000.0) << 16;
+        tx_stereo_buf_[i * 2] = sample;
+        tx_stereo_buf_[i * 2 + 1] = sample;
+    }
+
+    bool locked = false;
+    gpio_num_t prev_cand = GPIO_NUM_NC;
+    for (size_t idx = 0; idx < total; ++idx) {
+        const gpio_num_t cand = candidates[idx];
+        ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+        if (prev_cand != GPIO_NUM_NC) {
+            gpio_reset_pin(prev_cand);
+        }
+        i2s_std_gpio_config_t gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = bclk,
+            .ws = ws,
+            .dout = cand,
+            .din = I2S_GPIO_UNUSED,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        };
+        if (i2s_channel_reconfig_std_gpio(tx_handle_, &gpio_cfg) != ESP_OK) {
+            prev_cand = cand;
+            continue;
+        }
+        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+        ESP_LOGW(kTag, ">>> Cupid DOUT test [%u/%u]: GPIO%d <<<", static_cast<unsigned>(idx + 1),
+                 static_cast<unsigned>(total), cand);
+
+        for (int c = 0; c < 18; ++c) {
+            size_t written = 0;
+            i2s_channel_write(tx_handle_, tx_stereo_buf_.data(), kChunkSamples * sizeof(int32_t),
+                              &written, portMAX_DELAY);
+        }
+
+        TasWriteReg(kTasRegPage, 0x00);
+        TasWriteReg(kTasRegBook, 0x00);
+        uint8_t pwr = 0, am = 0, flt0 = 0, flt1 = 0;
+        TasReadReg(kTasRegPowerState, &pwr);
+        TasReadReg(kTasRegAutomuteState, &am);
+        TasReadReg(kTasRegChanFault, &flt0);
+        TasReadReg(kTasRegGlobalFault1, &flt1);
+        ESP_LOGI(kTag, "Cupid DOUT GPIO%d: pwr=0x%02x am=0x%02x flt=%02x,%02x", cand, pwr, am, flt0,
+                 flt1);
+
+        prev_cand = cand;
+        if (automute_idle != 0 && am == 0) {
+            ESP_LOGW(kTag, ">>> Cupid DOUT LOCKED via automute: GPIO%d <<<", cand);
+            *dout = cand;
+            locked = true;
+            break;
+        }
+
+        // Pause with zero output between candidate beeps so each beep index is audible cleanly.
+        ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+        vTaskDelay(pdMS_TO_TICKS(300));
+        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+    }
+
+    TasWriteReg(kTasRegPage, 0x00);
+    TasWriteReg(kTasRegBook, 0x00);
+    TasWriteReg(kTasRegAutomuteCtrl, 0x00);
+
+    if (!locked) {
+        const gpio_num_t fallback = candidates[0];
+        if (prev_cand != fallback) {
+            ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
+            if (prev_cand != GPIO_NUM_NC) {
+                gpio_reset_pin(prev_cand);
+            }
+            i2s_std_gpio_config_t restore_cfg = {
+                .mclk = I2S_GPIO_UNUSED,
+                .bclk = bclk,
+                .ws = ws,
+                .dout = fallback,
+                .din = I2S_GPIO_UNUSED,
+                .invert_flags = {
+                    .mclk_inv = false,
+                    .bclk_inv = false,
+                    .ws_inv = false,
+                },
+            };
+            ESP_ERROR_CHECK(i2s_channel_reconfig_std_gpio(tx_handle_, &restore_cfg));
+            ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+        }
+        *dout = fallback;
+        ESP_LOGW(kTag, "Cupid DOUT probe inconclusive by register; check audible [%u..%u] logs",
+                 1u, static_cast<unsigned>(total));
+    }
+}
+#endif
+
+void Du1906AudioCodec::InitTas5805m() {
+    if (tas5805m_dev_ == nullptr) {
         return;
     }
 
@@ -338,12 +626,13 @@ void Du1906AudioCodec::InitTas5805m(uint8_t addr) {
     if (ok) {
         tas5805m_ready_ = true;
         uint8_t ctrl2 = 0;
+        TasWriteReg(kTasRegPage, 0x00);
+        TasWriteReg(kTasRegBook, 0x00);
         TasReadReg(kTasRegDeviceCtrl2, &ctrl2);
-        ESP_LOGI(kTag, "TAS5805M initialized at 7-bit I2C addr 0x%02x (reg03=0x%02x)", actual_addr,
-                 ctrl2);
+        ESP_LOGI(kTag, "TAS5805M initialized (reg03=0x%02x)", ctrl2);
+        LogTas5805mDiag("after_init");
     } else {
-        ESP_LOGW(kTag, "TAS5805M init NACK at 0x%02x; falling back to software I2S volume",
-                 actual_addr);
+        ESP_LOGW(kTag, "TAS5805M init NACK; falling back to software I2S volume");
         i2c_master_bus_rm_device(tas5805m_dev_);
         tas5805m_dev_ = nullptr;
     }
@@ -388,8 +677,8 @@ void Du1906AudioCodec::SetTasMute(bool mute) {
     if (!tas5805m_ready_) {
         return;
     }
-    TasWriteReg(kTasRegBook, 0x00);
     TasWriteReg(kTasRegPage, 0x00);
+    TasWriteReg(kTasRegBook, 0x00);
     uint8_t val = 0x03;
     if (TasReadReg(kTasRegDeviceCtrl2, &val)) {
         if (mute) {
@@ -405,8 +694,8 @@ void Du1906AudioCodec::RecoverTasPlayState() {
     if (!tas5805m_ready_) {
         return;
     }
-    TasWriteReg(kTasRegBook, 0x00);
     TasWriteReg(kTasRegPage, 0x00);
+    TasWriteReg(kTasRegBook, 0x00);
     TasWriteReg(kTasRegFaultClear, 0x80);
     TasWriteReg(kTasRegDeviceCtrl2, 0x03);
 }
@@ -421,8 +710,8 @@ void Du1906AudioCodec::SetOutputVolume(int volume) {
     AudioCodec::SetOutputVolume(clamped);
     if (tas5805m_ready_) {
         std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
-        TasWriteReg(kTasRegBook, 0x00);
         TasWriteReg(kTasRegPage, 0x00);
+        TasWriteReg(kTasRegBook, 0x00);
         const size_t idx = static_cast<size_t>(clamped / 5);
         const size_t max_idx = (sizeof(tas5805m_volume) / sizeof(tas5805m_volume[0])) - 1;
         TasWriteReg(kTasRegMasterVol, tas5805m_volume[std::min(idx, max_idx)]);
@@ -453,11 +742,16 @@ void Du1906AudioCodec::EnableOutput(bool enable) {
     if (enable) {
         if (tx_handle_ != nullptr) {
             ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
-            vTaskDelay(pdMS_TO_TICKS(5));
+            vTaskDelay(pdMS_TO_TICKS(15));
         }
         {
             std::lock_guard<std::mutex> i2c_lock(i2c_mutex_);
             RecoverTasPlayState();
+            if (!logged_play_diag_) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                LogTas5805mDiag("on_play");
+                logged_play_diag_ = true;
+            }
         }
     } else {
         {
