@@ -36,6 +36,14 @@
 #define AUDIO_CODEC_ES7243E_ADDR       0x10  // 8-bit 0x20 (dual-mic ADC -> DU1906 DSP)
 #define AUDIO_CODEC_ES7243_LINEIN_ADDR 0
 #define AUDIO_CODEC_ES7243_AECREF_ADDR 0
+
+// Verified Cupid v2 power latch, active-LOW RGB LEDs, and button mapping
+#define CUPID_POWER_LATCH_GPIO         GPIO_NUM_19
+#define CUPID_LED_RED_GPIO             GPIO_NUM_33
+#define CUPID_LED_GREEN_GPIO           GPIO_NUM_32
+#define CUPID_LED_BLUE_GPIO            GPIO_NUM_16
+#define CUPID_MUTE_BUTTON_GPIO         GPIO_NUM_0
+#define CUPID_PLAY_BUTTON_GPIO         GPIO_NUM_38
 #else
 // Reverse-engineered from du1906/components/bds_light/lib/libbds_light_sdk.a
 #define DSP_SPI_MOSI_PIN         GPIO_NUM_33
@@ -63,6 +71,16 @@
 #define AUDIO_CODEC_I2C_SCL_PIN        GPIO_NUM_23
 #define AUDIO_CODEC_TAS5805M_ADDR      0x2E  // 8-bit 0x5C
 
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+// Cupid v2 buttons: Vol+/Vol- on GPIO39 (ADC1_CH3), Mute on GPIO0, Play on GPIO38
+#define BOOT_BUTTON_GPIO         GPIO_NUM_NC
+#define ADC_BUTTON_UNIT          ADC_UNIT_1
+#define ADC_BUTTON_CHANNEL       ADC_CHANNEL_3
+#define ADC_BTN_VOLUP_MIN_MV     1250
+#define ADC_BTN_VOLUP_MAX_MV     2000
+#define ADC_BTN_VOLDOWN_MIN_MV   600
+#define ADC_BTN_VOLDOWN_MAX_MV   1249
+#else
 // Buttons: GPIO36 (ADC1_CH0) 4-key resistor ladder + fallback GPIO0 BOOT key
 #define BOOT_BUTTON_GPIO         GPIO_NUM_0
 #define ADC_BUTTON_UNIT          ADC_UNIT_1
@@ -78,5 +96,6 @@
 #define ADC_BTN_MUTE_MAX_MV      2100
 #define ADC_BTN_SET_MIN_MV       2101
 #define ADC_BTN_SET_MAX_MV       2930
+#endif
 
 #endif // _BOARD_CONFIG_H_

@@ -1258,4 +1258,19 @@ config DU1906_DSP_PINOUT_CUPID
     help
         Select Cupid v2 DU1906 DSP SPI/RST/IRQ GPIO mapping instead of Korvo-DU1906.
 
+config DU1906_BT_A2DP_ENABLE
+    bool "Enable default-on Classic Bluetooth A2DP speaker"
+    default y
+    depends on BOARD_TYPE_ESP32_KORVO_DU1906 && BT_ENABLED && BT_A2DP_ENABLE
+    help
+        Start a Classic Bluetooth A2DP Sink + AVRCP speaker service at boot
+        that coexists with XiaoZhi AI voice interactions.
+
+config DU1906_BT_DEVICE_NAME
+    string "Bluetooth A2DP speaker device name"
+    default "XiaoZhi-DU1906"
+    depends on DU1906_BT_A2DP_ENABLE
+    help
+        Discoverable Classic Bluetooth device name advertised by the speaker.
+
 endmenu

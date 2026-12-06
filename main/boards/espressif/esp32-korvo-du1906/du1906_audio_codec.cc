@@ -442,6 +442,19 @@ void Du1906AudioCodec::SetOutputVolume(int volume) {
         const size_t max_idx = (sizeof(tas5805m_volume) / sizeof(tas5805m_volume[0])) - 1;
         TasWriteReg(kTasRegMasterVol, tas5805m_volume[std::min(idx, max_idx)]);
     }
+    std::function<void(int)> cb;
+    {
+        std::lock_guard<std::mutex> cb_lock(vol_cb_mutex_);
+        cb = volume_change_cb_;
+    }
+    if (cb) {
+        cb(clamped);
+    }
+}
+
+void Du1906AudioCodec::SetVolumeChangeCallback(std::function<void(int)> callback) {
+    std::lock_guard<std::mutex> cb_lock(vol_cb_mutex_);
+    volume_change_cb_ = std::move(callback);
 }
 
 void Du1906AudioCodec::EnableInput(bool enable) {
@@ -460,12 +473,12 @@ void Du1906AudioCodec::EnableInput(bool enable) {
     AudioCodec::EnableInput(enable);
 }
 
-void Du1906AudioCodec::EnableOutput(bool enable) {
-    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
-    if (enable == output_enabled_) {
+void Du1906AudioCodec::UpdateHwOutputStateLocked() {
+    const bool want_hw = output_enabled_ || bt_output_enabled_ || chime_output_enabled_;
+    if (want_hw == hw_output_enabled_) {
         return;
     }
-    if (enable) {
+    if (want_hw) {
         if (tx_handle_ != nullptr) {
             ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
             vTaskDelay(pdMS_TO_TICKS(15));
@@ -483,54 +496,240 @@ void Du1906AudioCodec::EnableOutput(bool enable) {
             ESP_ERROR_CHECK(i2s_channel_disable(tx_handle_));
         }
     }
-    AudioCodec::EnableOutput(enable);
+    hw_output_enabled_ = want_hw;
 }
 
-int Du1906AudioCodec::Write(const int16_t* data, int samples) {
+void Du1906AudioCodec::EnableOutput(bool enable) {
     std::lock_guard<std::mutex> tx_lock(tx_mutex_);
-    if (!output_enabled_ || tx_handle_ == nullptr || data == nullptr || samples <= 0) {
-        return 0;
+    if (enable == output_enabled_) {
+        return;
+    }
+    AudioCodec::EnableOutput(enable);
+    UpdateHwOutputStateLocked();
+}
+
+void Du1906AudioCodec::SetBtOutputEnabled(bool enable) {
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+    if (enable == bt_output_enabled_) {
+        return;
+    }
+    bt_output_enabled_ = enable;
+    UpdateHwOutputStateLocked();
+}
+
+void Du1906AudioCodec::SetBtDucked(bool ducked) {
+    bt_ducked_.store(ducked, std::memory_order_release);
+}
+
+void Du1906AudioCodec::SetChimeOutputEnabled(bool enable) {
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+    if (enable == chime_output_enabled_) {
+        return;
+    }
+    chime_output_enabled_ = enable;
+    UpdateHwOutputStateLocked();
+}
+
+void Du1906AudioCodec::PlayTone(Du1906Tone tone) {
+    struct ToneNote {
+        float freq_hz;
+        uint16_t duration_ms;
+    };
+
+    static constexpr ToneNote kPowerOn[] = {{523.25f, 130}, {659.25f, 130}, {783.99f, 220}};
+    static constexpr ToneNote kPowerOff[] = {{783.99f, 140}, {659.25f, 140}, {523.25f, 280}};
+    static constexpr ToneNote kModeBt[] = {{659.25f, 90}, {880.00f, 130}};
+    static constexpr ToneNote kModeChat[] = {{587.33f, 90}, {739.99f, 130}};
+    static constexpr ToneNote kBtConn[] = {{783.99f, 95}, {1046.50f, 145}};
+    static constexpr ToneNote kBtDisc[] = {{783.99f, 95}, {587.33f, 145}};
+
+    const ToneNote* notes = nullptr;
+    size_t note_count = 0;
+    switch (tone) {
+        case Du1906Tone::kPowerOn:
+            notes = kPowerOn;
+            note_count = sizeof(kPowerOn) / sizeof(kPowerOn[0]);
+            break;
+        case Du1906Tone::kPowerOff:
+            notes = kPowerOff;
+            note_count = sizeof(kPowerOff) / sizeof(kPowerOff[0]);
+            break;
+        case Du1906Tone::kModeBluetooth:
+            notes = kModeBt;
+            note_count = sizeof(kModeBt) / sizeof(kModeBt[0]);
+            break;
+        case Du1906Tone::kModeChat:
+            notes = kModeChat;
+            note_count = sizeof(kModeChat) / sizeof(kModeChat[0]);
+            break;
+        case Du1906Tone::kBtConnected:
+            notes = kBtConn;
+            note_count = sizeof(kBtConn) / sizeof(kBtConn[0]);
+            break;
+        case Du1906Tone::kBtDisconnected:
+            notes = kBtDisc;
+            note_count = sizeof(kBtDisc) / sizeof(kBtDisc[0]);
+            break;
+    }
+    if (notes == nullptr || note_count == 0 || output_sample_rate_ <= 0) {
+        return;
     }
 
-    const size_t stereo_samples = static_cast<size_t>(samples) * 2;
+    std::lock_guard<std::mutex> chime_lock(chime_mutex_);
+    chime_active_.store(true, std::memory_order_release);
+    SetChimeOutputEnabled(true);
+
+    const int sr = output_sample_rate_;
+    const size_t chunk_frames = static_cast<size_t>(sr / 100);  // 10 ms chunks
+    if (chime_pcm_buf_.size() < chunk_frames) {
+        chime_pcm_buf_.resize(chunk_frames);
+    }
+
+    static constexpr float kPi = 3.14159265358979323846f;
+    static constexpr float kTwoPi = 2.0f * kPi;
+    static constexpr float kPeakAmp = 9000.0f;
+
+    for (size_t n = 0; n < note_count; ++n) {
+        const size_t total_frames =
+            static_cast<size_t>(notes[n].duration_ms) * static_cast<size_t>(sr) / 1000U;
+        const size_t fade_in_frames = std::min(total_frames / 2U, static_cast<size_t>(sr) * 15U / 1000U);
+        const size_t fade_out_frames =
+            std::min(total_frames / 2U, static_cast<size_t>(sr) * 35U / 1000U);
+        const float phase_step = kTwoPi * notes[n].freq_hz / static_cast<float>(sr);
+        float phase = 0.0f;
+
+        size_t pos = 0;
+        while (pos < total_frames) {
+            const size_t count = std::min(chunk_frames, total_frames - pos);
+            for (size_t i = 0; i < count; ++i) {
+                const size_t idx = pos + i;
+                float env = 1.0f;
+                if (fade_in_frames > 0 && idx < fade_in_frames) {
+                    const float t = static_cast<float>(idx) / static_cast<float>(fade_in_frames);
+                    env = 0.5f * (1.0f - std::cosf(kPi * t));
+                } else if (fade_out_frames > 0 && idx + fade_out_frames >= total_frames) {
+                    const float rem = static_cast<float>(total_frames - 1U - idx) /
+                                      static_cast<float>(fade_out_frames);
+                    env = 0.5f * (1.0f - std::cosf(kPi * rem));
+                }
+                const float wave = 0.85f * std::sinf(phase) + 0.15f * std::sinf(2.0f * phase);
+                const int32_t sample = static_cast<int32_t>(wave * env * kPeakAmp);
+                chime_pcm_buf_[i] =
+                    static_cast<int16_t>(std::clamp<int32_t>(sample, INT16_MIN, INT16_MAX));
+                phase += phase_step;
+                if (phase >= kTwoPi) {
+                    phase -= kTwoPi;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+                if (hw_output_enabled_ && tx_handle_ != nullptr) {
+                    WriteStereoSlotsLocked(chime_pcm_buf_.data(), static_cast<int>(count), true,
+                                           pdMS_TO_TICKS(100));
+                }
+            }
+            pos += count;
+        }
+    }
+
+    // Flush 30 ms of silence before muting hardware output.
+    std::fill_n(chime_pcm_buf_.data(), chunk_frames, 0);
+    for (int i = 0; i < 3; ++i) {
+        std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+        if (hw_output_enabled_ && tx_handle_ != nullptr) {
+            WriteStereoSlotsLocked(chime_pcm_buf_.data(), static_cast<int>(chunk_frames), true,
+                                   pdMS_TO_TICKS(100));
+        }
+    }
+
+    SetChimeOutputEnabled(false);
+    chime_active_.store(false, std::memory_order_release);
+}
+
+int Du1906AudioCodec::WriteStereoSlotsLocked(const int16_t* samples, int frames, bool mono_input,
+                                             TickType_t timeout_ticks) {
+    const size_t stereo_samples = static_cast<size_t>(frames) * 2;
     if (tx_stereo_buf_.size() < stereo_samples) {
         tx_stereo_buf_.resize(stereo_samples);
     }
 
-    if (tas5805m_ready_) {
-        for (int i = 0; i < samples; ++i) {
+    auto to_slot = [](int16_t v) {
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
-            const int32_t s = static_cast<int32_t>(data[i]) << 16;
+        return static_cast<int32_t>(v) << 16;
 #else
-            const int16_t s = data[i];
+        return v;
 #endif
-            tx_stereo_buf_[i * 2] = s;
-            tx_stereo_buf_[i * 2 + 1] = s;
+    };
+
+    if (tas5805m_ready_) {
+        if (mono_input) {
+            for (int i = 0; i < frames; ++i) {
+                const auto s = to_slot(samples[i]);
+                tx_stereo_buf_[i * 2] = s;
+                tx_stereo_buf_[i * 2 + 1] = s;
+            }
+        } else {
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+            for (size_t i = 0; i < stereo_samples; ++i) {
+                tx_stereo_buf_[i] = to_slot(samples[i]);
+            }
+#else
+            std::memcpy(tx_stereo_buf_.data(), samples, stereo_samples * sizeof(int16_t));
+#endif
         }
     } else {
         const int32_t scale =
             static_cast<int32_t>(std::pow(static_cast<double>(output_volume_) / 100.0, 2.0) * 65536.0);
-        for (int i = 0; i < samples; ++i) {
-            int32_t v = static_cast<int32_t>((static_cast<int64_t>(data[i]) * scale) >> 16);
-            v = std::clamp<int32_t>(v, INT16_MIN, INT16_MAX);
-#if CONFIG_DU1906_DSP_PINOUT_CUPID
-            const int32_t s = v << 16;
-#else
-            const int16_t s = static_cast<int16_t>(v);
-#endif
-            tx_stereo_buf_[i * 2] = s;
-            tx_stereo_buf_[i * 2 + 1] = s;
+        auto scale_sample = [scale](int16_t raw) -> int16_t {
+            int32_t v = static_cast<int32_t>((static_cast<int64_t>(raw) * scale) >> 16);
+            return static_cast<int16_t>(std::clamp<int32_t>(v, INT16_MIN, INT16_MAX));
+        };
+        if (mono_input) {
+            for (int i = 0; i < frames; ++i) {
+                const auto s = to_slot(scale_sample(samples[i]));
+                tx_stereo_buf_[i * 2] = s;
+                tx_stereo_buf_[i * 2 + 1] = s;
+            }
+        } else {
+            for (size_t i = 0; i < stereo_samples; ++i) {
+                tx_stereo_buf_[i] = to_slot(scale_sample(samples[i]));
+            }
         }
     }
 
     using SlotSample = decltype(tx_stereo_buf_)::value_type;
     size_t bytes_written = 0;
     esp_err_t ret = i2s_channel_write(tx_handle_, tx_stereo_buf_.data(),
-                                      stereo_samples * sizeof(SlotSample), &bytes_written, portMAX_DELAY);
+                                      stereo_samples * sizeof(SlotSample), &bytes_written,
+                                      timeout_ticks);
     if (ret != ESP_OK) {
         return 0;
     }
     return static_cast<int>(bytes_written / (2 * sizeof(SlotSample)));
+}
+
+int Du1906AudioCodec::Write(const int16_t* data, int samples) {
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+    if (!hw_output_enabled_ || !output_enabled_ || tx_handle_ == nullptr || data == nullptr ||
+        samples <= 0) {
+        return 0;
+    }
+    return WriteStereoSlotsLocked(data, samples, true, portMAX_DELAY);
+}
+
+int Du1906AudioCodec::WriteStereo(const int16_t* interleaved_lr, int frames) {
+    if (bt_ducked_.load(std::memory_order_acquire) ||
+        chime_active_.load(std::memory_order_acquire) ||
+        interleaved_lr == nullptr || frames <= 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+    if (bt_ducked_.load(std::memory_order_acquire) ||
+        chime_active_.load(std::memory_order_acquire) ||
+        !hw_output_enabled_ || !bt_output_enabled_ || tx_handle_ == nullptr) {
+        return 0;
+    }
+    return WriteStereoSlotsLocked(interleaved_lr, frames, false, pdMS_TO_TICKS(100));
 }
 
 int Du1906AudioCodec::Read(int16_t* dest, int samples) {

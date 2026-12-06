@@ -70,6 +70,12 @@ public:
     void Run();
 
     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
+    int AddStateChangeListener(DeviceStateMachine::StateCallback callback) {
+        return state_machine_.AddStateChangeListener(std::move(callback));
+    }
+    void RemoveStateChangeListener(int listener_id) {
+        state_machine_.RemoveStateChangeListener(listener_id);
+    }
     bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
     
     /**
@@ -97,6 +103,7 @@ public:
      * Sends MAIN_EVENT_TOGGLE_CHAT to be handled in Run()
      */
     void ToggleChatState();
+    void CloseChatSession();
 
     /**
      * Start listening (event-based, thread-safe)

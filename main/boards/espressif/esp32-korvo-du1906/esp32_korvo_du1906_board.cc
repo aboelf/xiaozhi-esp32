@@ -2,29 +2,276 @@
 #include "button.h"
 #include "config.h"
 #include "du1906_audio_codec.h"
+#include "du1906_bt_a2dp.h"
 #include "du1906_dsp_driver.h"
 #include "wifi_board.h"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 
+#include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <esp_adc/adc_oneshot.h>
 #include <esp_log.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace {
 constexpr const char* kTag = "Esp32KorvoDu1906";
 }  // namespace
 
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+class CupidRgbLed {
+public:
+    enum class Color {
+        kOff,
+        kBlue,
+        kPurple,
+    };
+
+    CupidRgbLed() = default;
+    ~CupidRgbLed() { Deinit(); }
+
+    void Init() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        gpio_config_t io_conf = {};
+        io_conf.pin_bit_mask = (1ULL << CUPID_LED_RED_GPIO) | (1ULL << CUPID_LED_GREEN_GPIO) |
+                               (1ULL << CUPID_LED_BLUE_GPIO);
+        io_conf.mode = GPIO_MODE_OUTPUT;
+        io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        io_conf.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&io_conf);
+        ApplyColorLocked(Color::kOff);
+
+        if (timer_ == nullptr) {
+            esp_timer_create_args_t timer_args = {
+                .callback = &CupidRgbLed::TimerCallback,
+                .arg = this,
+                .dispatch_method = ESP_TIMER_TASK,
+                .name = "cupid_led",
+                .skip_unhandled_events = true,
+            };
+            ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer_));
+        }
+    }
+
+    void Deinit() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (timer_ != nullptr) {
+            (void)esp_timer_stop(timer_);
+            esp_timer_delete(timer_);
+            timer_ = nullptr;
+        }
+        enabled_ = false;
+        color_ = Color::kOff;
+        ApplyColorLocked(Color::kOff);
+    }
+
+    void SetPattern(Color color, bool enabled, bool blink_now) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (timer_ != nullptr) {
+            (void)esp_timer_stop(timer_);
+        }
+        color_ = enabled ? color : Color::kOff;
+        enabled_ = enabled && (color != Color::kOff);
+
+        if (!enabled_) {
+            step_ = 0;
+            ApplyColorLocked(Color::kOff);
+            return;
+        }
+
+        if (blink_now) {
+            step_ = 1;
+            ApplyColorLocked(color_);
+            if (timer_ != nullptr) {
+                esp_timer_start_once(timer_, kBlinkPulseUs);
+            }
+        } else {
+            step_ = 0;
+            ApplyColorLocked(Color::kOff);
+            if (timer_ != nullptr) {
+                esp_timer_start_once(timer_, kBlinkPeriodUs);
+            }
+        }
+    }
+
+private:
+    static constexpr uint64_t kBlinkPulseUs = 150ULL * 1000ULL;
+    static constexpr uint64_t kBlinkPeriodUs = 30ULL * 1000ULL * 1000ULL;
+
+    std::mutex mutex_;
+    esp_timer_handle_t timer_ = nullptr;
+    Color color_ = Color::kOff;
+    bool enabled_ = false;
+    int step_ = 0;
+
+    static void TimerCallback(void* arg) {
+        static_cast<CupidRgbLed*>(arg)->OnTimer();
+    }
+
+    static void ApplyColorLocked(Color color) {
+        // Active-LOW RGB LEDs: 0=ON, 1=OFF.
+        const int r = (color == Color::kPurple) ? 0 : 1;
+        const int g = 1;
+        const int b = (color == Color::kBlue || color == Color::kPurple) ? 0 : 1;
+        gpio_set_level(CUPID_LED_RED_GPIO, r);
+        gpio_set_level(CUPID_LED_GREEN_GPIO, g);
+        gpio_set_level(CUPID_LED_BLUE_GPIO, b);
+    }
+
+    void OnTimer() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!enabled_ || color_ == Color::kOff || timer_ == nullptr) {
+            ApplyColorLocked(Color::kOff);
+            return;
+        }
+
+        switch (step_) {
+            case 0:
+                ApplyColorLocked(color_);
+                step_ = 1;
+                esp_timer_start_once(timer_, kBlinkPulseUs);
+                break;
+            case 1:
+                ApplyColorLocked(Color::kOff);
+                step_ = 2;
+                esp_timer_start_once(timer_, kBlinkPulseUs);
+                break;
+            case 2:
+                ApplyColorLocked(color_);
+                step_ = 3;
+                esp_timer_start_once(timer_, kBlinkPulseUs);
+                break;
+            default:
+                ApplyColorLocked(Color::kOff);
+                step_ = 0;
+                esp_timer_start_once(timer_, kBlinkPeriodUs);
+                break;
+        }
+    }
+};
+#endif  // CONFIG_DU1906_DSP_PINOUT_CUPID
+
 class Esp32KorvoDu1906Board : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     adc_oneshot_unit_handle_t adc_handle_ = nullptr;
+    Du1906BtA2dp bt_a2dp_;
+    int state_listener_id_ = -1;
     Du1906DspDriver dsp_;
-    Button boot_button_;
     AdcButton* vol_up_button_ = nullptr;
     AdcButton* vol_down_button_ = nullptr;
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+    CupidRgbLed rgb_led_;
+    Button* mute_button_ = nullptr;
+    Button* play_button_ = nullptr;
+    std::atomic<bool> chat_mode_{false};
+    std::atomic<bool> power_ready_{false};
+#else
+    Button boot_button_;
     AdcButton* mute_button_ = nullptr;
     AdcButton* set_button_ = nullptr;
+#endif
+    std::atomic<bool> powering_off_{false};
+
+    void PlayToneAsync(Du1906Tone tone) {
+        if (powering_off_.load(std::memory_order_acquire)) {
+            return;
+        }
+        Application::GetInstance().Schedule([this, tone]() {
+            if (powering_off_.load(std::memory_order_acquire)) {
+                return;
+            }
+            static_cast<Du1906AudioCodec*>(GetAudioCodec())->PlayTone(tone);
+        });
+    }
+
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+    static bool IsActiveChatState(DeviceState state) {
+        switch (state) {
+            case kDeviceStateConnecting:
+            case kDeviceStateListening:
+            case kDeviceStateSpeaking:
+            case kDeviceStateNotifying:
+            case kDeviceStateAudioTesting:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void UpdateCupidLed(bool blink_now) {
+        if (!chat_mode_.load(std::memory_order_acquire)) {
+            rgb_led_.SetPattern(CupidRgbLed::Color::kBlue, true, blink_now);
+            return;
+        }
+        const auto state = Application::GetInstance().GetDeviceState();
+        if (IsActiveChatState(state)) {
+            rgb_led_.SetPattern(CupidRgbLed::Color::kOff, false, false);
+        } else {
+            rgb_led_.SetPattern(CupidRgbLed::Color::kPurple, true, blink_now);
+        }
+    }
+
+    void EnterBluetoothMode() {
+        chat_mode_.store(false, std::memory_order_release);
+        Application::GetInstance().CloseChatSession();
+        bt_a2dp_.SetModePaused(false);
+        UpdateCupidLed(true);
+        PlayToneAsync(Du1906Tone::kModeBluetooth);
+        ESP_LOGI(kTag, "Mode -> Bluetooth (Blue double-blink / 30s)");
+    }
+
+    void EnterChatMode() {
+        if (chat_mode_.load(std::memory_order_acquire)) {
+            Application::GetInstance().ToggleChatState();
+            return;
+        }
+        chat_mode_.store(true, std::memory_order_release);
+        bt_a2dp_.SetModePaused(true);
+        UpdateCupidLed(true);
+        PlayToneAsync(Du1906Tone::kModeChat);
+        ESP_LOGI(kTag, "Mode -> Chat (Purple double-blink / 30s in standby, OFF during talk)");
+    }
+
+    void PowerOff() {
+        if (!power_ready_.load(std::memory_order_acquire) ||
+            powering_off_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        Application::GetInstance().Schedule([this]() {
+            ESP_LOGI(kTag, "Shutting down Cupid v2...");
+            rgb_led_.SetPattern(CupidRgbLed::Color::kOff, false, false);
+            Application::GetInstance().CloseChatSession();
+            bt_a2dp_.SetModePaused(true);
+            auto* codec = static_cast<Du1906AudioCodec*>(GetAudioCodec());
+            codec->PlayTone(Du1906Tone::kPowerOff);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            bt_a2dp_.Stop();
+            gpio_set_level(AUDIO_CODEC_PA_PIN, 0);
+            gpio_set_level(CUPID_POWER_LATCH_GPIO, 0);
+            ESP_LOGI(kTag, "Power latch released (GPIO19=0); if USB powered, press Play to reboot");
+
+            while (gpio_get_level(CUPID_PLAY_BUTTON_GPIO) == 0) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            while (true) {
+                if (gpio_get_level(CUPID_PLAY_BUTTON_GPIO) == 0) {
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                    if (gpio_get_level(CUPID_PLAY_BUTTON_GPIO) == 0) {
+                        esp_restart();
+                    }
+                }
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        });
+    }
+#endif  // CONFIG_DU1906_DSP_PINOUT_CUPID
 
     void InitializeI2c() {
         i2c_master_bus_config_t bus_cfg = {
@@ -44,7 +291,14 @@ private:
 
     void InitializeDsp() {
         if (dsp_.Init()) {
-            dsp_.StartWakeupListener([](const std::string& word) {
+            dsp_.StartWakeupListener([this](const std::string& word) {
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+                if (!chat_mode_.load(std::memory_order_acquire)) {
+                    ESP_LOGI(kTag, "Ignoring wake word in Bluetooth mode: %s", word.c_str());
+                    return;
+                }
+#endif
+                bt_a2dp_.NotifyWakeWord();
                 Application::GetInstance().Schedule([word]() {
                     auto& app = Application::GetInstance();
                     if (app.GetDeviceState() != kDeviceStateStarting) {
@@ -90,6 +344,27 @@ private:
     }
 
     void InitializeButtons() {
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+        mute_button_ = new Button(CUPID_MUTE_BUTTON_GPIO, false, 3000);
+        mute_button_->OnClick([this]() { EnterBluetoothMode(); });
+        mute_button_->OnLongPress([this]() { EnterWifiConfigMode(); });
+
+        button_config_t play_btn_cfg = {
+            .long_press_time = 2500,
+            .short_press_time = 0,
+        };
+        button_gpio_config_t play_gpio_cfg = {
+            .gpio_num = CUPID_PLAY_BUTTON_GPIO,
+            .active_level = 0,
+            .enable_power_save = false,
+            .disable_pull = true,
+        };
+        button_handle_t play_handle = nullptr;
+        ESP_ERROR_CHECK(iot_button_new_gpio_device(&play_btn_cfg, &play_gpio_cfg, &play_handle));
+        play_button_ = new Button(play_handle);
+        play_button_->OnClick([this]() { EnterChatMode(); });
+        play_button_->OnLongPress([this]() { PowerOff(); });
+#else
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -98,6 +373,7 @@ private:
             }
             app.ToggleChatState();
         });
+#endif
 
         adc_oneshot_unit_init_cfg_t init_cfg = {
             .unit_id = ADC_BUTTON_UNIT,
@@ -105,7 +381,7 @@ private:
             .ulp_mode = ADC_ULP_MODE_DISABLE,
         };
         if (adc_oneshot_new_unit(&init_cfg, &adc_handle_) != ESP_OK) {
-            ESP_LOGW(kTag, "ADC oneshot init failed; only BOOT button active");
+            ESP_LOGW(kTag, "ADC oneshot init failed; only GPIO buttons active");
             return;
         }
 
@@ -132,6 +408,7 @@ private:
             codec->SetOutputVolume(std::max(0, codec->output_volume() - 10));
         });
 
+#if !CONFIG_DU1906_DSP_PINOUT_CUPID
         adc_cfg.button_index = 2;
         adc_cfg.min = ADC_BTN_MUTE_MIN_MV;
         adc_cfg.max = ADC_BTN_MUTE_MAX_MV;
@@ -151,6 +428,7 @@ private:
         set_button_ = new AdcButton(adc_cfg);
         set_button_->OnClick([]() { Application::GetInstance().ToggleChatState(); });
         set_button_->OnLongPress([this]() { EnterWifiConfigMode(); });
+#endif
     }
 
 public:
@@ -164,24 +442,88 @@ public:
               .reset_pin = DSP_RESET_GPIO,
               .irq_pin = DSP_IRQ_GPIO,
               .clock_hz = DSP_SPI_CLOCK_HZ,
-          }),
-          boot_button_(BOOT_BUTTON_GPIO) {
+          })
+#if !CONFIG_DU1906_DSP_PINOUT_CUPID
+          ,
+          boot_button_(BOOT_BUTTON_GPIO)
+#endif
+    {
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+        gpio_config_t pwr_conf = {};
+        pwr_conf.pin_bit_mask = 1ULL << CUPID_POWER_LATCH_GPIO;
+        pwr_conf.mode = GPIO_MODE_OUTPUT;
+        pwr_conf.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&pwr_conf);
+        gpio_set_level(CUPID_POWER_LATCH_GPIO, 1);
+        rgb_led_.Init();
+#endif
         InitializeI2c();
         InitializeDsp();
         InitializeButtons();
     }
 
     virtual ~Esp32KorvoDu1906Board() {
+        if (state_listener_id_ >= 0) {
+            Application::GetInstance().RemoveStateChangeListener(state_listener_id_);
+            state_listener_id_ = -1;
+        }
+        bt_a2dp_.Stop();
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+        rgb_led_.Deinit();
+        delete play_button_;
+#else
+        delete set_button_;
+#endif
         delete vol_up_button_;
         delete vol_down_button_;
         delete mute_button_;
-        delete set_button_;
         if (adc_handle_ != nullptr) {
             adc_oneshot_del_unit(adc_handle_);
         }
         if (i2c_bus_ != nullptr) {
             i2c_del_master_bus(i2c_bus_);
         }
+    }
+
+    virtual void StartNetwork() override {
+        WifiBoard::StartNetwork();
+        if (state_listener_id_ < 0) {
+            state_listener_id_ = Application::GetInstance().AddStateChangeListener(
+                [this](DeviceState /*old_state*/, DeviceState new_state) {
+                    bt_a2dp_.OnDeviceStateChanged(new_state);
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+                    UpdateCupidLed(false);
+#endif
+                });
+        }
+        auto* codec = static_cast<Du1906AudioCodec*>(GetAudioCodec());
+        codec->SetVolumeChangeCallback([this](int vol) { bt_a2dp_.NotifyLocalVolumeChanged(vol); });
+        bt_a2dp_.SetConnectionCallback([this](bool connected) {
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+            if (IsActiveChatState(Application::GetInstance().GetDeviceState())) {
+                return;
+            }
+#endif
+            PlayToneAsync(connected ? Du1906Tone::kBtConnected : Du1906Tone::kBtDisconnected);
+        });
+#if CONFIG_DU1906_BT_A2DP_ENABLE
+        bt_a2dp_.Start(codec, CONFIG_DU1906_BT_DEVICE_NAME);
+#endif
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+        bt_a2dp_.SetModePaused(false);
+        UpdateCupidLed(true);
+        power_ready_.store(true, std::memory_order_release);
+        PlayToneAsync(Du1906Tone::kPowerOn);
+#endif
+    }
+
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+#if CONFIG_DU1906_BT_A2DP_ENABLE
+        if (level == PowerSaveLevel::PERFORMANCE) {
+            level = PowerSaveLevel::BALANCED;
+        }
+#endif
+        WifiBoard::SetPowerSaveLevel(level);
     }
 
     virtual AudioCodec* GetAudioCodec() override {

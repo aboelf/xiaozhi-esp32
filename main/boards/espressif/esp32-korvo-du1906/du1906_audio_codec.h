@@ -4,13 +4,24 @@
 #include "audio_codec.h"
 #include "du1906_dsp_driver.h"
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <vector>
 
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <sdkconfig.h>
+
+enum class Du1906Tone {
+    kPowerOn,
+    kPowerOff,
+    kModeBluetooth,
+    kModeChat,
+    kBtConnected,
+    kBtDisconnected,
+};
 
 class Du1906AudioCodec : public AudioCodec {
 public:
@@ -26,6 +37,12 @@ public:
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;
 
+    void SetBtOutputEnabled(bool enable);
+    void SetBtDucked(bool ducked);
+    int WriteStereo(const int16_t* interleaved_lr, int frames);
+    void SetVolumeChangeCallback(std::function<void(int)> callback);
+    void PlayTone(Du1906Tone tone);
+
 protected:
     virtual int Read(int16_t* dest, int samples) override;
     virtual int Write(const int16_t* data, int samples) override;
@@ -39,9 +56,18 @@ private:
     gpio_num_t pa_pin_ = GPIO_NUM_NC;
 
     bool tas5805m_ready_ = false;
+    bool hw_output_enabled_ = false;
+    bool bt_output_enabled_ = false;
+    bool chime_output_enabled_ = false;
+    std::atomic<bool> bt_ducked_{false};
+    std::atomic<bool> chime_active_{false};
     std::mutex tx_mutex_;
     std::mutex rx_mutex_;
     std::mutex i2c_mutex_;
+    std::mutex chime_mutex_;
+    std::mutex vol_cb_mutex_;
+    std::function<void(int)> volume_change_cb_;
+    std::vector<int16_t> chime_pcm_buf_;
 
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
     std::vector<int32_t> tx_stereo_buf_;
@@ -62,6 +88,9 @@ private:
     bool TasReadReg(uint8_t reg, uint8_t* val);
     void SetTasMute(bool mute);
     void RecoverTasPlayState();
+    void UpdateHwOutputStateLocked();
+    void SetChimeOutputEnabled(bool enable);
+    int WriteStereoSlotsLocked(const int16_t* samples, int frames, bool mono_input, TickType_t timeout_ticks);
 };
 
 #endif // DU1906_AUDIO_CODEC_H_
