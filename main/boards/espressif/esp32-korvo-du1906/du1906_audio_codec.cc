@@ -542,6 +542,10 @@ void Du1906AudioCodec::PlayTone(Du1906Tone tone) {
     static constexpr ToneNote kModeChat[] = {{587.33f, 90}, {739.99f, 130}};
     static constexpr ToneNote kBtConn[] = {{783.99f, 95}, {1046.50f, 145}};
     static constexpr ToneNote kBtDisc[] = {{783.99f, 95}, {587.33f, 145}};
+    static constexpr ToneNote kTwsMaster[] = {{523.25f, 90}, {783.99f, 150}};
+    static constexpr ToneNote kTwsSlave[] = {{783.99f, 90}, {523.25f, 150}};
+    static constexpr ToneNote kTwsStandalone[] = {{659.25f, 200}};
+    static constexpr ToneNote kTwsPaired[] = {{659.25f, 70}, {987.77f, 130}};
 
     const ToneNote* notes = nullptr;
     size_t note_count = 0;
@@ -569,6 +573,22 @@ void Du1906AudioCodec::PlayTone(Du1906Tone tone) {
         case Du1906Tone::kBtDisconnected:
             notes = kBtDisc;
             note_count = sizeof(kBtDisc) / sizeof(kBtDisc[0]);
+            break;
+        case Du1906Tone::kTwsRoleMaster:
+            notes = kTwsMaster;
+            note_count = sizeof(kTwsMaster) / sizeof(kTwsMaster[0]);
+            break;
+        case Du1906Tone::kTwsRoleSlave:
+            notes = kTwsSlave;
+            note_count = sizeof(kTwsSlave) / sizeof(kTwsSlave[0]);
+            break;
+        case Du1906Tone::kTwsRoleStandalone:
+            notes = kTwsStandalone;
+            note_count = sizeof(kTwsStandalone) / sizeof(kTwsStandalone[0]);
+            break;
+        case Du1906Tone::kTwsPaired:
+            notes = kTwsPaired;
+            note_count = sizeof(kTwsPaired) / sizeof(kTwsPaired[0]);
             break;
     }
     if (notes == nullptr || note_count == 0 || output_sample_rate_ <= 0) {
@@ -730,6 +750,21 @@ int Du1906AudioCodec::WriteStereo(const int16_t* interleaved_lr, int frames) {
         return 0;
     }
     return WriteStereoSlotsLocked(interleaved_lr, frames, false, pdMS_TO_TICKS(100));
+}
+
+int Du1906AudioCodec::WriteMonoBt(const int16_t* mono_samples, int frames) {
+    if (bt_ducked_.load(std::memory_order_acquire) ||
+        chime_active_.load(std::memory_order_acquire) ||
+        mono_samples == nullptr || frames <= 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+    if (bt_ducked_.load(std::memory_order_acquire) ||
+        chime_active_.load(std::memory_order_acquire) ||
+        !hw_output_enabled_ || !bt_output_enabled_ || tx_handle_ == nullptr) {
+        return 0;
+    }
+    return WriteStereoSlotsLocked(mono_samples, frames, true, pdMS_TO_TICKS(100));
 }
 
 int Du1906AudioCodec::Read(int16_t* dest, int samples) {

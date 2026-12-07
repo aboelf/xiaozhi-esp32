@@ -199,7 +199,11 @@ bool Du1906BtA2dp::Start(Du1906AudioCodec* codec, const char* device_name) {
         return false;
     }
 
-    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+    if (bt_disabled_.load(std::memory_order_acquire)) {
+        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    } else {
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+    }
     if (mode_paused_.load(std::memory_order_acquire)) {
         ducked_.store(true, std::memory_order_release);
         codec_->SetBtDucked(true);
@@ -282,6 +286,11 @@ void Du1906BtA2dp::Stop() {
     volume_notify_registered_.store(false, std::memory_order_release);
     paused_by_ducking_.store(false, std::memory_order_release);
     ducked_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        has_remote_bda_ = false;
+        std::memset(remote_bda_, 0, sizeof(remote_bda_));
+    }
     leftover_len_ = 0;
 
     if (s_instance_ == this) {
@@ -327,8 +336,18 @@ void Du1906BtA2dp::OnA2dpEvent(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* par
             const uint8_t* bda = param->conn_stat.remote_bda;
             const auto st = param->conn_stat.state;
             if (st == ESP_A2D_CONNECTION_STATE_CONNECTED) {
-                a2dp_connected_.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+                    std::memcpy(remote_bda_, bda, 6);
+                    has_remote_bda_ = true;
+                }
                 esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+                if (bt_disabled_.load(std::memory_order_acquire)) {
+                    ESP_LOGI(kTag, "BT disabled (TWS slave); disconnecting incoming A2DP");
+                    esp_a2d_sink_disconnect(const_cast<uint8_t*>(bda));
+                    break;
+                }
+                a2dp_connected_.store(true, std::memory_order_release);
                 ESP_LOGI(kTag, "A2DP connected [%02x:%02x:%02x:%02x:%02x:%02x]",
                          bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
                 std::function<void(bool)> cb;
@@ -344,13 +363,22 @@ void Du1906BtA2dp::OnA2dpEvent(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* par
                 a2dp_started_.store(false, std::memory_order_release);
                 paused_by_ducking_.store(false, std::memory_order_release);
                 prefetching_.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+                    has_remote_bda_ = false;
+                    std::memset(remote_bda_, 0, sizeof(remote_bda_));
+                }
                 if (codec_ != nullptr) {
                     codec_->SetBtOutputEnabled(false);
                 }
                 if (data_sem_ != nullptr) {
                     xSemaphoreGive(data_sem_);
                 }
-                esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+                if (bt_disabled_.load(std::memory_order_acquire)) {
+                    esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+                } else {
+                    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+                }
                 ESP_LOGI(kTag, "A2DP disconnected [%02x:%02x:%02x:%02x:%02x:%02x]",
                          bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
                 if (was_connected) {
@@ -416,6 +444,7 @@ void Du1906BtA2dp::OnA2dpData(const uint8_t* data, uint32_t len) {
         stopping_.load(std::memory_order_acquire) ||
         ducked_.load(std::memory_order_acquire) ||
         mode_paused_.load(std::memory_order_acquire) ||
+        bt_disabled_.load(std::memory_order_acquire) ||
         !a2dp_started_.load(std::memory_order_acquire)) {
         return;
     }
@@ -553,6 +582,43 @@ void Du1906BtA2dp::SetConnectionCallback(std::function<void(bool)> callback) {
     conn_cb_ = std::move(callback);
 }
 
+void Du1906BtA2dp::SetStereoOutputCallback(StereoOutputCallback callback) {
+    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+    stereo_out_cb_ = std::move(callback);
+}
+
+void Du1906BtA2dp::SetStreamStopCallback(StreamStopCallback callback) {
+    std::lock_guard<std::mutex> lock(ctrl_mutex_);
+    stream_stop_cb_ = std::move(callback);
+}
+
+void Du1906BtA2dp::SetBtDisabled(bool disabled) {
+    const bool prev = bt_disabled_.exchange(disabled, std::memory_order_acq_rel);
+    if (!started_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (disabled) {
+        esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+        uint8_t bda[6] = {};
+        bool has_bda = false;
+        {
+            std::lock_guard<std::mutex> lock(ctrl_mutex_);
+            if (has_remote_bda_) {
+                std::memcpy(bda, remote_bda_, 6);
+                has_bda = true;
+            }
+        }
+        if (a2dp_connected_.load(std::memory_order_acquire) && has_bda) {
+            esp_a2d_sink_disconnect(bda);
+        }
+        if (data_sem_ != nullptr) {
+            xSemaphoreGive(data_sem_);
+        }
+    } else if (prev && !a2dp_connected_.load(std::memory_order_acquire)) {
+        esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+    }
+}
+
 void Du1906BtA2dp::SetModePaused(bool paused) {
     mode_paused_.store(paused, std::memory_order_release);
     if (!started_.load(std::memory_order_acquire)) {
@@ -680,14 +746,25 @@ void Du1906BtA2dp::OutputTask() {
             break;
         }
 
+        StereoOutputCallback stereo_cb;
+        StreamStopCallback stop_cb;
+        {
+            std::lock_guard<std::mutex> lock(ctrl_mutex_);
+            stereo_cb = stereo_out_cb_;
+            stop_cb = stream_stop_cb_;
+        }
+
         int idle_timeouts = 0;
         while (!stopping_.load(std::memory_order_acquire)) {
             if (ducked_.load(std::memory_order_acquire) ||
                 mode_paused_.load(std::memory_order_acquire) ||
+                bt_disabled_.load(std::memory_order_acquire) ||
                 !a2dp_connected_.load(std::memory_order_acquire) ||
                 !Application::GetInstance().GetAudioService().IsPlaybackIdle()) {
                 FlushRingbuf();
-                if (codec_ != nullptr) {
+                if (stop_cb) {
+                    stop_cb();
+                } else if (codec_ != nullptr) {
                     codec_->SetBtOutputEnabled(false);
                 }
                 prefetching_.store(true, std::memory_order_release);
@@ -700,7 +777,9 @@ void Du1906BtA2dp::OutputTask() {
 
             if (item == nullptr || item_size == 0) {
                 if (++idle_timeouts >= 10) {
-                    if (codec_ != nullptr) {
+                    if (stop_cb) {
+                        stop_cb();
+                    } else if (codec_ != nullptr) {
                         codec_->SetBtOutputEnabled(false);
                     }
                     leftover_len_ = 0;
@@ -755,10 +834,12 @@ void Du1906BtA2dp::OutputTask() {
                 stereo_ptr = reinterpret_cast<const int16_t*>(raw_buf_.data());
             }
 
-            if (codec_ == nullptr) {
+            if (codec_ == nullptr && !stereo_cb) {
                 continue;
             }
-            codec_->SetBtOutputEnabled(true);
+            if (!stereo_cb) {
+                codec_->SetBtOutputEnabled(true);
+            }
 
             if (resampler_ != nullptr) {
                 uint32_t out_frames = 0;
@@ -773,8 +854,12 @@ void Du1906BtA2dp::OutputTask() {
                     static_cast<uint32_t>(complete_frames),
                     reinterpret_cast<esp_ae_sample_t>(stereo_out_.data()), &actual_out_frames);
                 if (cvt_ret == ESP_OK && actual_out_frames > 0) {
-                    const int written =
-                        codec_->WriteStereo(stereo_out_.data(), static_cast<int>(actual_out_frames));
+                    int written = static_cast<int>(actual_out_frames);
+                    if (stereo_cb) {
+                        stereo_cb(stereo_out_.data(), written);
+                    } else {
+                        written = codec_->WriteStereo(stereo_out_.data(), written);
+                    }
                     if (!logged_stream_active_.exchange(true, std::memory_order_acq_rel)) {
                         ESP_LOGI(kTag,
                                  "A2DP audio output active: src=%dHz %dch -> %dHz (written=%d frames)",
@@ -784,8 +869,12 @@ void Du1906BtA2dp::OutputTask() {
                     ESP_LOGE(kTag, "Stereo resampler process error: %d", cvt_ret);
                 }
             } else {
-                const int written =
-                    codec_->WriteStereo(stereo_ptr, static_cast<int>(complete_frames));
+                int written = static_cast<int>(complete_frames);
+                if (stereo_cb) {
+                    stereo_cb(stereo_ptr, written);
+                } else {
+                    written = codec_->WriteStereo(stereo_ptr, written);
+                }
                 if (!logged_stream_active_.exchange(true, std::memory_order_acq_rel)) {
                     ESP_LOGI(kTag,
                              "A2DP audio output active: src=%dHz %dch -> %dHz (written=%d frames)",

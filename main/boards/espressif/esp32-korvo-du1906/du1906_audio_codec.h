@@ -21,6 +21,10 @@ enum class Du1906Tone {
     kModeChat,
     kBtConnected,
     kBtDisconnected,
+    kTwsRoleMaster,
+    kTwsRoleSlave,
+    kTwsRoleStandalone,
+    kTwsPaired,
 };
 
 class Du1906AudioCodec : public AudioCodec {
@@ -40,6 +44,7 @@ public:
     void SetBtOutputEnabled(bool enable);
     void SetBtDucked(bool ducked);
     int WriteStereo(const int16_t* interleaved_lr, int frames);
+    int WriteMonoBt(const int16_t* mono_samples, int frames);
     void SetVolumeChangeCallback(std::function<void(int)> callback);
     void PlayTone(Du1906Tone tone);
 

@@ -25,7 +25,8 @@
                 "CONFIG_BT_BLE_ENABLED=n",
                 "CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST=y",
                 "CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y",
-                "CONFIG_DU1906_BT_A2DP_ENABLE=y"
+                "CONFIG_DU1906_BT_A2DP_ENABLE=y",
+                "CONFIG_LWIP_IPV6=n"
             ]
         },
         {
@@ -51,7 +52,8 @@
                 "CONFIG_BT_BLE_ENABLED=n",
                 "CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST=y",
                 "CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y",
-                "CONFIG_DU1906_BT_A2DP_ENABLE=y"
+                "CONFIG_DU1906_BT_A2DP_ENABLE=y",
+                "CONFIG_LWIP_IPV6=n"
             ]
         }
     ]

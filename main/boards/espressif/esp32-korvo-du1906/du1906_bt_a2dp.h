@@ -35,6 +35,9 @@ public:
     Du1906BtA2dp(const Du1906BtA2dp&) = delete;
     Du1906BtA2dp& operator=(const Du1906BtA2dp&) = delete;
 
+    using StereoOutputCallback = std::function<void(const int16_t* interleaved_lr, int frames)>;
+    using StreamStopCallback = std::function<void()>;
+
     bool Start(Du1906AudioCodec* codec, const char* device_name);
     void Stop();
 
@@ -42,7 +45,10 @@ public:
     void OnDeviceStateChanged(DeviceState new_state);
     void NotifyLocalVolumeChanged(int volume_percent);
     void SetModePaused(bool paused);
+    void SetBtDisabled(bool disabled);
     void SetConnectionCallback(std::function<void(bool)> callback);
+    void SetStereoOutputCallback(StereoOutputCallback callback);
+    void SetStreamStopCallback(StreamStopCallback callback);
 
     bool IsConnected() const { return a2dp_connected_.load(std::memory_order_acquire); }
 
@@ -73,6 +79,7 @@ private:
     std::atomic<bool> applying_remote_vol_{false};
     std::atomic<bool> ducked_{false};
     std::atomic<bool> mode_paused_{false};
+    std::atomic<bool> bt_disabled_{false};
     std::atomic<bool> paused_by_ducking_{false};
     std::atomic<bool> prefetching_{true};
     std::atomic<bool> logged_stream_active_{false};
@@ -83,6 +90,10 @@ private:
 
     std::mutex ctrl_mutex_;
     std::function<void(bool)> conn_cb_;
+    StereoOutputCallback stereo_out_cb_;
+    StreamStopCallback stream_stop_cb_;
+    uint8_t remote_bda_[6] = {};
+    bool has_remote_bda_ = false;
     uint8_t leftover_[4] = {};
     size_t leftover_len_ = 0;
 
@@ -121,13 +132,19 @@ private:
 
 class Du1906BtA2dp {
 public:
+    using StereoOutputCallback = std::function<void(const int16_t* interleaved_lr, int frames)>;
+    using StreamStopCallback = std::function<void()>;
+
     bool Start(Du1906AudioCodec*, const char*) { return false; }
     void Stop() {}
     void NotifyWakeWord() {}
     void OnDeviceStateChanged(DeviceState) {}
     void NotifyLocalVolumeChanged(int) {}
     void SetModePaused(bool) {}
+    void SetBtDisabled(bool) {}
     void SetConnectionCallback(std::function<void(bool)>) {}
+    void SetStereoOutputCallback(StereoOutputCallback) {}
+    void SetStreamStopCallback(StreamStopCallback) {}
     bool IsConnected() const { return false; }
 };
 

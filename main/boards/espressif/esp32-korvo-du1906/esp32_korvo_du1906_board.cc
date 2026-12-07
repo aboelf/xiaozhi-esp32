@@ -4,16 +4,19 @@
 #include "du1906_audio_codec.h"
 #include "du1906_bt_a2dp.h"
 #include "du1906_dsp_driver.h"
+#include "du1906_tws.h"
 #include "wifi_board.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <esp_adc/adc_oneshot.h>
 #include <esp_log.h>
+#include <esp_mac.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -29,7 +32,15 @@ public:
     enum class Color {
         kOff,
         kBlue,
+        kGreen,
+        kCyan,
         kPurple,
+    };
+
+    enum class BlinkMode {
+        kOff,
+        kDoubleBlink30s,
+        kSlowSingleBlink2s,
     };
 
     CupidRgbLed() = default;
@@ -66,20 +77,21 @@ public:
             esp_timer_delete(timer_);
             timer_ = nullptr;
         }
-        enabled_ = false;
+        mode_ = BlinkMode::kOff;
         color_ = Color::kOff;
         ApplyColorLocked(Color::kOff);
     }
 
-    void SetPattern(Color color, bool enabled, bool blink_now) {
+    void SetPattern(Color color, BlinkMode mode, bool blink_now) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (timer_ != nullptr) {
             (void)esp_timer_stop(timer_);
         }
-        color_ = enabled ? color : Color::kOff;
-        enabled_ = enabled && (color != Color::kOff);
+        const bool active = (mode != BlinkMode::kOff) && (color != Color::kOff);
+        color_ = active ? color : Color::kOff;
+        mode_ = active ? mode : BlinkMode::kOff;
 
-        if (!enabled_) {
+        if (!active) {
             step_ = 0;
             ApplyColorLocked(Color::kOff);
             return;
@@ -95,7 +107,10 @@ public:
             step_ = 0;
             ApplyColorLocked(Color::kOff);
             if (timer_ != nullptr) {
-                esp_timer_start_once(timer_, kBlinkPeriodUs);
+                const uint64_t wait_us = (mode_ == BlinkMode::kSlowSingleBlink2s)
+                                             ? kSlowSinglePeriodUs
+                                             : kBlinkPeriodUs;
+                esp_timer_start_once(timer_, wait_us);
             }
         }
     }
@@ -103,11 +118,12 @@ public:
 private:
     static constexpr uint64_t kBlinkPulseUs = 150ULL * 1000ULL;
     static constexpr uint64_t kBlinkPeriodUs = 30ULL * 1000ULL * 1000ULL;
+    static constexpr uint64_t kSlowSinglePeriodUs = 2000ULL * 1000ULL;
 
     std::mutex mutex_;
     esp_timer_handle_t timer_ = nullptr;
     Color color_ = Color::kOff;
-    bool enabled_ = false;
+    BlinkMode mode_ = BlinkMode::kOff;
     int step_ = 0;
 
     static void TimerCallback(void* arg) {
@@ -117,8 +133,10 @@ private:
     static void ApplyColorLocked(Color color) {
         // Active-LOW RGB LEDs: 0=ON, 1=OFF.
         const int r = (color == Color::kPurple) ? 0 : 1;
-        const int g = 1;
-        const int b = (color == Color::kBlue || color == Color::kPurple) ? 0 : 1;
+        const int g = (color == Color::kGreen || color == Color::kCyan) ? 0 : 1;
+        const int b = (color == Color::kBlue || color == Color::kCyan || color == Color::kPurple)
+                          ? 0
+                          : 1;
         gpio_set_level(CUPID_LED_RED_GPIO, r);
         gpio_set_level(CUPID_LED_GREEN_GPIO, g);
         gpio_set_level(CUPID_LED_BLUE_GPIO, b);
@@ -126,8 +144,21 @@ private:
 
     void OnTimer() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!enabled_ || color_ == Color::kOff || timer_ == nullptr) {
+        if (mode_ == BlinkMode::kOff || color_ == Color::kOff || timer_ == nullptr) {
             ApplyColorLocked(Color::kOff);
+            return;
+        }
+
+        if (mode_ == BlinkMode::kSlowSingleBlink2s) {
+            if (step_ == 0) {
+                ApplyColorLocked(color_);
+                step_ = 1;
+                esp_timer_start_once(timer_, kBlinkPulseUs);
+            } else {
+                ApplyColorLocked(Color::kOff);
+                step_ = 0;
+                esp_timer_start_once(timer_, kSlowSinglePeriodUs);
+            }
             return;
         }
 
@@ -162,10 +193,13 @@ private:
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     adc_oneshot_unit_handle_t adc_handle_ = nullptr;
     Du1906BtA2dp bt_a2dp_;
+    Du1906Tws tws_;
     int state_listener_id_ = -1;
     Du1906DspDriver dsp_;
     AdcButton* vol_up_button_ = nullptr;
     AdcButton* vol_down_button_ = nullptr;
+    std::atomic<bool> applying_tws_vol_{false};
+    std::atomic<bool> was_tws_paired_{false};
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
     CupidRgbLed rgb_led_;
     Button* mute_button_ = nullptr;
@@ -207,24 +241,37 @@ private:
 
     void UpdateCupidLed(bool blink_now) {
         if (!chat_mode_.load(std::memory_order_acquire)) {
-            rgb_led_.SetPattern(CupidRgbLed::Color::kBlue, true, blink_now);
+            const auto role = tws_.role();
+            const bool peer_online = tws_.IsPeerOnline();
+            if (role == Du1906TwsRole::kSlaveRight && !peer_online) {
+                rgb_led_.SetPattern(CupidRgbLed::Color::kGreen,
+                                    CupidRgbLed::BlinkMode::kSlowSingleBlink2s, blink_now);
+            } else if (role != Du1906TwsRole::kStandalone && peer_online) {
+                rgb_led_.SetPattern(CupidRgbLed::Color::kCyan,
+                                    CupidRgbLed::BlinkMode::kDoubleBlink30s, blink_now);
+            } else {
+                rgb_led_.SetPattern(CupidRgbLed::Color::kBlue,
+                                    CupidRgbLed::BlinkMode::kDoubleBlink30s, blink_now);
+            }
             return;
         }
         const auto state = Application::GetInstance().GetDeviceState();
         if (IsActiveChatState(state)) {
-            rgb_led_.SetPattern(CupidRgbLed::Color::kOff, false, false);
+            rgb_led_.SetPattern(CupidRgbLed::Color::kOff, CupidRgbLed::BlinkMode::kOff, false);
         } else {
-            rgb_led_.SetPattern(CupidRgbLed::Color::kPurple, true, blink_now);
+            rgb_led_.SetPattern(CupidRgbLed::Color::kPurple,
+                                CupidRgbLed::BlinkMode::kDoubleBlink30s, blink_now);
         }
     }
 
     void EnterBluetoothMode() {
         chat_mode_.store(false, std::memory_order_release);
         Application::GetInstance().CloseChatSession();
+        tws_.SetChatMode(false);
         bt_a2dp_.SetModePaused(false);
         UpdateCupidLed(true);
         PlayToneAsync(Du1906Tone::kModeBluetooth);
-        ESP_LOGI(kTag, "Mode -> Bluetooth (Blue double-blink / 30s)");
+        ESP_LOGI(kTag, "Mode -> Bluetooth (Blue/Cyan double-blink / 30s)");
     }
 
     void EnterChatMode() {
@@ -233,10 +280,25 @@ private:
             return;
         }
         chat_mode_.store(true, std::memory_order_release);
+        tws_.SetChatMode(true);
         bt_a2dp_.SetModePaused(true);
         UpdateCupidLed(true);
         PlayToneAsync(Du1906Tone::kModeChat);
         ESP_LOGI(kTag, "Mode -> Chat (Purple double-blink / 30s in standby, OFF during talk)");
+    }
+
+    void SetTwsRoleAction(Du1906TwsRole role) {
+        Application::GetInstance().Schedule([this, role]() {
+            tws_.SetRole(role);
+            UpdateCupidLed(true);
+            Du1906Tone tone = Du1906Tone::kTwsRoleStandalone;
+            if (role == Du1906TwsRole::kMasterLeft) {
+                tone = Du1906Tone::kTwsRoleMaster;
+            } else if (role == Du1906TwsRole::kSlaveRight) {
+                tone = Du1906Tone::kTwsRoleSlave;
+            }
+            PlayToneAsync(tone);
+        });
     }
 
     void PowerOff() {
@@ -246,8 +308,14 @@ private:
         }
         Application::GetInstance().Schedule([this]() {
             ESP_LOGI(kTag, "Shutting down Cupid v2...");
-            rgb_led_.SetPattern(CupidRgbLed::Color::kOff, false, false);
+            rgb_led_.SetPattern(CupidRgbLed::Color::kOff, CupidRgbLed::BlinkMode::kOff, false);
             Application::GetInstance().CloseChatSession();
+            if (tws_.role() == Du1906TwsRole::kMasterLeft) {
+                tws_.SendPowerOffToSlave();
+            } else if (tws_.role() == Du1906TwsRole::kSlaveRight) {
+                tws_.SendByeToPeer();
+            }
+            tws_.Stop();
             bt_a2dp_.SetModePaused(true);
             auto* codec = static_cast<Du1906AudioCodec*>(GetAudioCodec());
             codec->PlayTone(Du1906Tone::kPowerOff);
@@ -348,6 +416,7 @@ private:
         mute_button_ = new Button(CUPID_MUTE_BUTTON_GPIO, false, 3000);
         mute_button_->OnClick([this]() { EnterBluetoothMode(); });
         mute_button_->OnLongPress([this]() { EnterWifiConfigMode(); });
+        mute_button_->OnMultipleClick([this]() { SetTwsRoleAction(Du1906TwsRole::kStandalone); }, 3);
 
         button_config_t play_btn_cfg = {
             .long_press_time = 2500,
@@ -398,6 +467,9 @@ private:
             auto* codec = GetAudioCodec();
             codec->SetOutputVolume(std::min(100, codec->output_volume() + 10));
         });
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+        vol_up_button_->OnLongPress([this]() { SetTwsRoleAction(Du1906TwsRole::kMasterLeft); });
+#endif
 
         adc_cfg.button_index = 1;
         adc_cfg.min = ADC_BTN_VOLDOWN_MIN_MV;
@@ -407,6 +479,9 @@ private:
             auto* codec = GetAudioCodec();
             codec->SetOutputVolume(std::max(0, codec->output_volume() - 10));
         });
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+        vol_down_button_->OnLongPress([this]() { SetTwsRoleAction(Du1906TwsRole::kSlaveRight); });
+#endif
 
 #if !CONFIG_DU1906_DSP_PINOUT_CUPID
         adc_cfg.button_index = 2;
@@ -467,6 +542,7 @@ public:
             Application::GetInstance().RemoveStateChangeListener(state_listener_id_);
             state_listener_id_ = -1;
         }
+        tws_.Stop();
         bt_a2dp_.Stop();
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
         rgb_led_.Deinit();
@@ -491,13 +567,19 @@ public:
             state_listener_id_ = Application::GetInstance().AddStateChangeListener(
                 [this](DeviceState /*old_state*/, DeviceState new_state) {
                     bt_a2dp_.OnDeviceStateChanged(new_state);
+                    tws_.OnDeviceStateChanged(new_state);
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
                     UpdateCupidLed(false);
 #endif
                 });
         }
         auto* codec = static_cast<Du1906AudioCodec*>(GetAudioCodec());
-        codec->SetVolumeChangeCallback([this](int vol) { bt_a2dp_.NotifyLocalVolumeChanged(vol); });
+        codec->SetVolumeChangeCallback([this](int vol) {
+            bt_a2dp_.NotifyLocalVolumeChanged(vol);
+            if (!applying_tws_vol_.load(std::memory_order_acquire)) {
+                tws_.OnLocalVolumeChanged(vol);
+            }
+        });
         bt_a2dp_.SetConnectionCallback([this](bool connected) {
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
             if (IsActiveChatState(Application::GetInstance().GetDeviceState())) {
@@ -507,7 +589,52 @@ public:
             PlayToneAsync(connected ? Du1906Tone::kBtConnected : Du1906Tone::kBtDisconnected);
         });
 #if CONFIG_DU1906_BT_A2DP_ENABLE
-        bt_a2dp_.Start(codec, CONFIG_DU1906_BT_DEVICE_NAME);
+        bt_a2dp_.SetStereoOutputCallback(
+            [this](const int16_t* lr, int frames) { tws_.FeedMasterStereo(lr, frames); });
+        bt_a2dp_.SetStreamStopCallback([this]() { tws_.OnMasterStreamStop(); });
+
+        tws_.SetStateCallback([this](Du1906TwsRole role, bool peer_online) {
+            bt_a2dp_.SetBtDisabled(role == Du1906TwsRole::kSlaveRight);
+            const bool prev_paired =
+                was_tws_paired_.exchange(peer_online, std::memory_order_acq_rel);
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+            UpdateCupidLed(true);
+            if (!prev_paired && peer_online &&
+                !IsActiveChatState(Application::GetInstance().GetDeviceState())) {
+                PlayToneAsync(Du1906Tone::kTwsPaired);
+            }
+#else
+            if (!prev_paired && peer_online) {
+                PlayToneAsync(Du1906Tone::kTwsPaired);
+            }
+#endif
+        });
+        tws_.SetVolumeCallback([this](int vol) {
+            Application::GetInstance().Schedule([this, vol]() {
+                auto* c = static_cast<Du1906AudioCodec*>(GetAudioCodec());
+                if (tws_.role() == Du1906TwsRole::kMasterLeft) {
+                    c->SetOutputVolume(vol);
+                } else {
+                    applying_tws_vol_.store(true, std::memory_order_release);
+                    c->SetOutputVolume(vol);
+                    applying_tws_vol_.store(false, std::memory_order_release);
+                }
+            });
+        });
+#if CONFIG_DU1906_DSP_PINOUT_CUPID
+        tws_.SetPowerOffCallback([this]() { PowerOff(); });
+#endif
+        tws_.Start(codec);
+        bt_a2dp_.SetBtDisabled(tws_.role() == Du1906TwsRole::kSlaveRight);
+
+        uint8_t mac[6] = {};
+        char bt_name[32] = {};
+        if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+            std::snprintf(bt_name, sizeof(bt_name), "XiaoZhi-%02X%02X", mac[4], mac[5]);
+        } else {
+            std::snprintf(bt_name, sizeof(bt_name), "%s", CONFIG_DU1906_BT_DEVICE_NAME);
+        }
+        bt_a2dp_.Start(codec, bt_name);
 #endif
 #if CONFIG_DU1906_DSP_PINOUT_CUPID
         bt_a2dp_.SetModePaused(false);
