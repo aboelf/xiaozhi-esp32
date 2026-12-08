@@ -549,52 +549,64 @@ void Du1906AudioCodec::PlayTone(Du1906Tone tone) {
 
     const ToneNote* notes = nullptr;
     size_t note_count = 0;
+    const char* tone_name = "unknown";
     switch (tone) {
         case Du1906Tone::kPowerOn:
             notes = kPowerOn;
             note_count = sizeof(kPowerOn) / sizeof(kPowerOn[0]);
+            tone_name = "PowerOn";
             break;
         case Du1906Tone::kPowerOff:
             notes = kPowerOff;
             note_count = sizeof(kPowerOff) / sizeof(kPowerOff[0]);
+            tone_name = "PowerOff";
             break;
         case Du1906Tone::kModeBluetooth:
             notes = kModeBt;
             note_count = sizeof(kModeBt) / sizeof(kModeBt[0]);
+            tone_name = "ModeBluetooth";
             break;
         case Du1906Tone::kModeChat:
             notes = kModeChat;
             note_count = sizeof(kModeChat) / sizeof(kModeChat[0]);
+            tone_name = "ModeChat";
             break;
         case Du1906Tone::kBtConnected:
             notes = kBtConn;
             note_count = sizeof(kBtConn) / sizeof(kBtConn[0]);
+            tone_name = "BtConnected";
             break;
         case Du1906Tone::kBtDisconnected:
             notes = kBtDisc;
             note_count = sizeof(kBtDisc) / sizeof(kBtDisc[0]);
+            tone_name = "BtDisconnected";
             break;
         case Du1906Tone::kTwsRoleMaster:
             notes = kTwsMaster;
             note_count = sizeof(kTwsMaster) / sizeof(kTwsMaster[0]);
+            tone_name = "TwsRoleMaster";
             break;
         case Du1906Tone::kTwsRoleSlave:
             notes = kTwsSlave;
             note_count = sizeof(kTwsSlave) / sizeof(kTwsSlave[0]);
+            tone_name = "TwsRoleSlave";
             break;
         case Du1906Tone::kTwsRoleStandalone:
             notes = kTwsStandalone;
             note_count = sizeof(kTwsStandalone) / sizeof(kTwsStandalone[0]);
+            tone_name = "TwsRoleStandalone";
             break;
         case Du1906Tone::kTwsPaired:
             notes = kTwsPaired;
             note_count = sizeof(kTwsPaired) / sizeof(kTwsPaired[0]);
+            tone_name = "TwsPaired";
             break;
     }
     if (notes == nullptr || note_count == 0 || output_sample_rate_ <= 0) {
         return;
     }
 
+    ESP_LOGI(kTag, "PlayTone: %s", tone_name);
     std::lock_guard<std::mutex> chime_lock(chime_mutex_);
     chime_active_.store(true, std::memory_order_release);
     SetChimeOutputEnabled(true);
