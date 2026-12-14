@@ -4,6 +4,7 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "cjson_utils.h"
+#include "dismiss_phrase.h"
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
@@ -662,6 +663,10 @@ void Application::InitializeProtocol() {
             }
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
+                    if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
+                        ESP_LOGW(TAG, "Ignoring tts start while audio channel is closed");
+                        return;
+                    }
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
@@ -684,8 +689,11 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
+                    Schedule([this, display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
+                            return;
+                        }
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });
@@ -699,11 +707,23 @@ void Application::InitializeProtocol() {
                 if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
                     glyphs.clear();
                 }
-                ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
-                          glyphs = std::move(glyphs), bpp]() {
+                const std::string message(text->valuestring);
+                const bool dismiss = IsDismissPhrase(message);
+                ESP_LOGI(TAG, ">> %s", message.c_str());
+                Schedule([this, display, message = std::move(message), glyphs = std::move(glyphs),
+                          bpp, dismiss]() {
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
+                    if (dismiss) {
+                        const auto state = GetDeviceState();
+                        if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+                            state == kDeviceStateSpeaking) {
+                            ESP_LOGI(TAG,
+                                     "Dismiss phrase matched (%s); closing chat session silently",
+                                     message.c_str());
+                            CloseChatSessionNow();
+                        }
+                    }
                 });
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
@@ -812,24 +832,31 @@ void Application::DismissAlert() {
 void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT); }
 
 void Application::CloseChatSession() {
-    Schedule([this]() {
-        auto state = GetDeviceState();
-        if (state == kDeviceStateNotifying) {
-            StopNotification();
-        }
-        if (state == kDeviceStateSpeaking) {
-            AbortSpeaking(kAbortReasonNone);
-        }
-        if (protocol_ && protocol_->IsAudioChannelOpened()) {
-            protocol_->CloseAudioChannel();
-        }
-        audio_service_.ResetDecoder();
-        audio_service_.EnableVoiceProcessing(false);
-        if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
-            state == kDeviceStateSpeaking || state == kDeviceStateNotifying) {
-            SetDeviceState(kDeviceStateIdle);
-        }
-    });
+    Schedule([this]() { CloseChatSessionNow(); });
+}
+
+void Application::CloseChatSessionNow() {
+    auto state = GetDeviceState();
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+    }
+    if (state == kDeviceStateSpeaking) {
+        AbortSpeaking(kAbortReasonNone);
+    }
+    aborted_ = true;
+    audio_service_.EnableVoiceProcessing(false);
+    while (audio_service_.PopPacketFromSendQueue()) {
+        // Discard residual microphone frames so they are not uploaded later.
+    }
+    audio_service_.ResetDecoder();
+    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+        protocol_->CloseAudioChannel();
+    }
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+        state == kDeviceStateSpeaking || state == kDeviceStateNotifying) {
+        SetDeviceState(kDeviceStateIdle);
+    }
 }
 
 void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }

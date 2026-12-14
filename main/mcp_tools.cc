@@ -179,6 +179,18 @@ void McpServer::AddCommonTools() {
                 return true;
             });
 
+    AddTool("self.conversation.close",
+            "End the current voice conversation immediately and put the device into silent "
+            "standby until the user wakes it again with the wake word. Use this when the user "
+            "dismisses you or asks you to stay quiet, stop talking, or end the conversation "
+            "(e.g. '退下', '保持安静', '安静', '别说话', '不用了', '先休息吧', '结束对话').",
+            PropertyList(), [](const PropertyList&) -> ReturnValue {
+                auto& app = Application::GetInstance();
+                // Defer twice so ReplyResult -> SendMcpMessage runs before closing the channel.
+                app.Schedule([&app]() { app.Schedule([&app]() { app.CloseChatSession(); }); });
+                return true;
+            });
+
     auto backlight = board.GetBacklight();
     if (backlight) {
         AddTool("self.screen.set_brightness", "Set the brightness of the screen.",

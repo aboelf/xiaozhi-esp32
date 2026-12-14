@@ -59,6 +59,7 @@ class McpServerTest(unittest.TestCase):
                         std::cout << "default\t" << payload << '\n';
                     }
                     void Reboot() { std::abort(); }
+                    void CloseChatSession() {}
                     bool UpgradeFirmware(const std::string&) { std::abort(); }
                 };
                 class Settings {
